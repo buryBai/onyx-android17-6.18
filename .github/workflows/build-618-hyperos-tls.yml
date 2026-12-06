@@ -1,0 +1,90 @@
+name: Onyx 6.18.66 HyperOS TLS build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  balanced:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout build overlay
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Checkout pinned Onyx source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Loukious/onyx-android17-6.18
+          ref: 563effbcf53c0eaef331fdcbb8779b212f535b60
+          path: onyx-upstream-source
+          persist-credentials: false
+      - name: Checkout pinned runner setup
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Loukious/onyx-android17-6.18
+          ref: 07b528997741690312b68d97cb75e95eb7e54366
+          path: onyx-upstream-ci
+          persist-credentials: false
+      - name: Prepare hosted Linux runner
+        run: bash onyx-upstream-ci/ci/bootstrap_runner.sh
+      - name: Build Balanced kernel and verify TLS module placement
+        shell: bash
+        env:
+          KONOHA_CI_REVISION: 07b528997741690312b68d97cb75e95eb7e54366
+        run: |
+          python3 618/build-onyx-618-hyperos.py onyx-upstream-source \
+            --workspace "$RUNNER_TEMP/onyx-hyperos-work" \
+            --output "$RUNNER_TEMP/onyx-hyperos-export" \
+            --jobs "$KONOHA_BUILD_JOBS" --memory-mb "$KONOHA_BUILD_MEMORY_MB"
+      - name: Archive ROM integration output
+        shell: bash
+        run: |
+          archive=onyx-6.18.66-hyperos-balanced-tls.tar.gz
+          tar -C "$RUNNER_TEMP/onyx-hyperos-export" -czf "$RUNNER_TEMP/$archive" .
+          cd "$RUNNER_TEMP"
+          sha256sum "$archive" > "$archive.sha256"
+      - name: Upload ROM integration output
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: onyx-6.18.66-hyperos-balanced-tls
+          path: |
+            ${{ runner.temp }}/onyx-6.18.66-hyperos-balanced-tls.tar.gz
+            ${{ runner.temp }}/onyx-6.18.66-hyperos-balanced-tls.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Archive raw build inputs for Recovery packaging
+        shell: bash
+        run: |
+          shopt -s nullglob
+          reports=("$RUNNER_TEMP"/onyx-hyperos-work/*/artifacts/*/report.json)
+          if [[ ${#reports[@]} -ne 1 ]]; then
+            printf 'Expected one raw build report, found %s\n' "${#reports[@]}" >&2
+            exit 1
+          fi
+          archive=onyx-6.18.66-hyperos-balanced-tls-raw.tar.gz
+          tar -C "${reports[0]%/*}" -czf "$RUNNER_TEMP/$archive" .
+          cd "$RUNNER_TEMP"
+          sha256sum "$archive" > "$archive.sha256"
+      - name: Upload raw build inputs for Recovery packaging
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: onyx-6.18.66-hyperos-balanced-tls-raw
+          path: |
+            ${{ runner.temp }}/onyx-6.18.66-hyperos-balanced-tls-raw.tar.gz
+            ${{ runner.temp }}/onyx-6.18.66-hyperos-balanced-tls-raw.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Upload build failure evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: onyx-6.18.66-hyperos-build-failure
+          path: ${{ runner.temp }}/onyx-hyperos-work/*/artifacts/*/build.log
+          if-no-files-found: warn
+          retention-days: 7
