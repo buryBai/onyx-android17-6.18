@@ -1,1 +1,98 @@
-11
+#!/usr/bin/env python3
+"""Apply the Onyx 6.18 TLS build overlay to a clean, pinned source checkout."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+PIN = '563effbcf53c0eaef331fdcbb8779b212f535b60'
+PATCH = Path(__file__).with_name('onyx-618-hyperos-tls.patch')
+PATCH_HASH = 'c3bf10229451cd7015029808d2f4d4981d6fa11ed073fc251802f5ce474b1ea5'
+COMMON_FILE = 'bazel/modules_private.bzl'
+REPLAY_NAME = 'patches/hyperos-tls-6.18.patch'
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def git(source, *args, **kwargs):
+    return subprocess.run(['git', '-C', str(source), *args], check=True, **kwargs)
+
+
+def apply_overlay(source):
+    patch = PATCH.read_bytes()
+    if digest(patch) != PATCH_HASH:
+        raise ValueError('TLS overlay digest mismatch')
+    common = source / 'common' / COMMON_FILE
+    inventory = source / 'port/common-source-hashes.json'
+    manifest = source / 'port/features/manifest.json'
+    replay_path = manifest.parent / REPLAY_NAME
+    if replay_path.exists() or replay_path.is_symlink():
+        raise ValueError('TLS replay patch path already exists')
+    inventory_bytes = inventory.read_bytes()
+    entry = json.loads(inventory_bytes)[COMMON_FILE]
+    original = common.read_bytes()
+    if entry != {'sha256': digest(original), 'executable': False}:
+        raise ValueError('Common snapshot inventory differs from pinned source')
+    common_diff, remainder = patch.split(b'diff --git a/port/build.py ', 1)
+    if not remainder or not common_diff.startswith(b'diff --git a/common/'):
+        raise ValueError('Unexpected TLS overlay patch layout')
+    # The checked-in Common tree and the independently synced ACK tree both
+    # need this change. Upstream replays the second patch inside Common itself.
+    replay = common_diff.replace(b'a/common/', b'a/').replace(b'b/common/', b'b/')
+    git(source, 'apply', '--check', '--whitespace=error-all', '-', input=patch)
+    git(source, 'apply', '--whitespace=error-all', '-', input=patch)
+    updated = digest(common.read_bytes())
+    old_hash = entry['sha256'].encode()
+    if inventory_bytes.count(old_hash) != 1 or updated.encode() == old_hash:
+        raise ValueError('Common snapshot digest could not be updated unambiguously')
+    inventory.write_bytes(inventory_bytes.replace(old_hash, updated.encode(), 1))
+    selections = json.loads(manifest.read_bytes())
+    selections['patch_series'].append({'path': REPLAY_NAME, 'sha256': digest(replay)})
+    replay_path.parent.mkdir(parents=True, exist_ok=True)
+    replay_path.write_bytes(replay)
+    manifest.write_bytes((json.dumps(selections, indent=2, ensure_ascii=True) + '\n').encode())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('source', type=Path, help='dedicated, clean checkout of the pinned upstream commit')
+    parser.add_argument('--workspace', type=Path, help='outside the source checkout, enables the upstream build')
+    parser.add_argument('--output', type=Path, help='separate ROM integration output directory')
+    parser.add_argument('--jobs', type=int, default=4)
+    parser.add_argument('--memory-mb', type=int, default=20000)
+    args = parser.parse_args()
+    if bool(args.workspace) != bool(args.output):
+        parser.error('--workspace and --output must be supplied together')
+    if args.jobs < 1 or args.memory_mb < 1024:
+        parser.error('Invalid build resource limits')
+    if args.workspace and sys.platform != 'linux':
+        parser.error('The upstream Kleaf build requires Linux')
+    source = args.source.resolve()
+    root = Path(git(source, 'rev-parse', '--show-toplevel', capture_output=True, text=True).stdout.strip())
+    revision = git(source, 'rev-parse', 'HEAD', capture_output=True, text=True).stdout.strip()
+    if root.resolve() != source or revision != PIN:
+        parser.error('Use the dedicated checkout at ' + PIN)
+    if git(source, 'status', '--porcelain', '--untracked-files=all', capture_output=True).stdout:
+        parser.error('Use a clean dedicated source checkout')
+    apply_overlay(source)
+    print('Applied TLS config, module output and verified Common replay inputs.', flush=True)
+    if args.workspace:
+        subprocess.run([sys.executable, str(source / 'port/rom/build.py'), '--source', str(source),
+                        '--workspace', str(args.workspace.resolve()), '--output', str(args.output.resolve()),
+                        '--variant', 'balanced', '--jobs', str(args.jobs),
+                        '--memory-mb', str(args.memory_mb)], check=True)
+        output = args.output.resolve()
+        receipt = json.loads((output / 'onyx-source-build.json').read_bytes())
+        module = output / 'tls.ko'
+        if ('CONFIG_TLS=m' not in (output / '.config').read_text().splitlines()
+                or 'tls.ko' not in (output / 'system_dlkm.modules').read_text().splitlines()
+                or receipt['sha256'].get('tls.ko') != digest(module.read_bytes())):
+            raise ValueError('ROM integration output does not contain verified system_dlkm TLS')
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,34 @@
+diff --git a/common/bazel/modules_private.bzl b/common/bazel/modules_private.bzl
+--- a/common/bazel/modules_private.bzl
++++ b/common/bazel/modules_private.bzl
+@@ -148,6 +148,7 @@
+     "net/sunrpc/auth_gss/auth_rpcgss.ko",
+     "net/sunrpc/auth_gss/rpcsec_gss_krb5.ko",
+     "net/sunrpc/sunrpc.ko",
++    "net/tls/tls.ko",
+ ] + NATIVE_WIRELESS_MODULES
+ 
+ _X86_GKI_MODULES_LIST = [
+diff --git a/port/build.py b/port/build.py
+--- a/port/build.py
++++ b/port/build.py
+@@ -54,6 +54,8 @@
+                 members[path.name] = name
+         if not wanted <= set(selected):
+             raise ValueError("Native component outputs are missing: " + ", ".join(sorted(wanted-set(selected))))
++        if "net/tls/tls.ko" not in selected:
++            raise ValueError("Missing matched net/tls/tls.ko in GKI module staging")
+         verification = verify(list(selected.values()), symvers, release)
+         native_abi = [verify_native_exports(selected[output], output, symvers, components)
+                       for output in sorted(wanted)]
+diff --git a/port/features/manifest.json b/port/features/manifest.json
+--- a/port/features/manifest.json
++++ b/port/features/manifest.json
+@@ -31,6 +31,7 @@
+     "CONFIG_TMPFS_XATTR": "y",
+     "CONFIG_TMPFS_POSIX_ACL": "y",
+     "CONFIG_WIREGUARD": "y",
++    "CONFIG_TLS": "m",
+     "CONFIG_TCP_CONG_ADVANCED": "y",
+     "CONFIG_TCP_CONG_BBR": "y",
+     "CONFIG_TCP_CONG_BBR3": "y",
