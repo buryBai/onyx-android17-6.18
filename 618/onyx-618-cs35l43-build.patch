@@ -4742,14 +4742,13 @@ diff --git a/bazel/modules_private.bzl b/bazel/modules_private.bzl
 diff --git a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
 --- a/sound/soc/codecs/Kconfig
 +++ b/sound/soc/codecs/Kconfig
-@@ -2826,6 +2826,12 @@
+@@ -2826,6 +2826,11 @@
  	tristate "Qualcomm TX Macro in LPASS(Low Power Audio SubSystem)"
  
  
 +config SND_SOC_ONYX_CS35L43
 +	tristate "Cirrus Logic CS35L43 I2C codec for Onyx"
-+	depends on I2C && SND_SOC && FW_CS_DSP
-+	select REGMAP_I2C
++	depends on I2C && SND_SOC && REGMAP_I2C
 +	select SND_SOC_WM_ADSP
 +
  config SND_SOC_CS40L26
