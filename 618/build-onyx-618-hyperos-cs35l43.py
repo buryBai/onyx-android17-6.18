@@ -85,7 +85,7 @@ def main():
     apply_overlay(source)
     apply_cmillet(source, 'b45e80f38be9ede428893f8813fbd3afdddedd69b72a2bf8e9bb18432aa82b8e')
     apply_cirrus(source, 'a2e0d35c5873be4af13b48736b382b3cc8ae7765c3976fce5b4fd91f161e72ae')
-    apply_codec(source, '41434ef45211c2102ea6544fa7bd786a0c01af41f2c70751403af067be7dd46e')
+    apply_codec(source, '7c54afdf53055e101ec4ff79e4fb2ca79e0a9f3b063dab80ca331b2d184aae02')
     print('Applied TLS config, module output and verified Common replay inputs.', flush=True)
     if args.workspace:
         subprocess.run([sys.executable, str(source / 'port/rom/build.py'), '--source', str(source),

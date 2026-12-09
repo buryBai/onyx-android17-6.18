@@ -1999,8 +1999,8 @@ new file mode 100644
 +
 +	dev_dbg(cs35l43->dev, "%s\n", __func__);
 +
-+	switch (fmt & SND_SOC_DAIFMT_MASTER_MASK) {
-+	case SND_SOC_DAIFMT_CBS_CFS:
++	switch (fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) {
++	case SND_SOC_DAIFMT_CBC_CFC:
 +		break;
 +	default:
 +		dev_warn(cs35l43->dev,
@@ -2245,7 +2245,7 @@ new file mode 100644
 +	return 0;
 +}
 +
-+int cs35l43_component_write(struct snd_soc_component *component,
++static int cs35l43_component_write(struct snd_soc_component *component,
 +				unsigned int reg, unsigned int val)
 +{
 +	struct cs35l43_private *cs35l43 =
@@ -2259,7 +2259,7 @@ new file mode 100644
 +	return ret;
 +}
 +
-+unsigned int cs35l43_component_read(struct snd_soc_component *component,
++static unsigned int cs35l43_component_read(struct snd_soc_component *component,
 +				unsigned int reg)
 +{
 +	struct cs35l43_private *cs35l43 =
