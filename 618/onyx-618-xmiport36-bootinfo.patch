@@ -1,0 +1,207 @@
+diff --git a/drivers/Kconfig b/drivers/Kconfig
+--- a/drivers/Kconfig
++++ b/drivers/Kconfig
+@@ -217,6 +217,7 @@
+ 
+ source "drivers/android/Kconfig"
+ source "drivers/millet/Kconfig"
++source "drivers/onyx_bootinfo/Kconfig"
+ 
+ source "drivers/nvdimm/Kconfig"
+ 
+diff --git a/drivers/Makefile b/drivers/Makefile
+--- a/drivers/Makefile
++++ b/drivers/Makefile
+@@ -199,3 +199,4 @@
+ 
+ obj-$(CONFIG_DIBS)		+= dibs/
+ obj-$(CONFIG_S390)		+= s390/
++obj-$(CONFIG_ONYX_BOOTINFO) += onyx_bootinfo/
+diff --git a/drivers/onyx_bootinfo/Kconfig b/drivers/onyx_bootinfo/Kconfig
+new file mode 100644
+--- /dev/null
++++ b/drivers/onyx_bootinfo/Kconfig
+@@ -0,0 +1,5 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++config ONYX_BOOTINFO
++	bool "Onyx boot reason sysfs compatibility"
++	depends on SYSFS
+diff --git a/drivers/onyx_bootinfo/Makefile b/drivers/onyx_bootinfo/Makefile
+new file mode 100644
+--- /dev/null
++++ b/drivers/onyx_bootinfo/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-y += bootinfo.o
+diff --git a/drivers/onyx_bootinfo/bootinfo.c b/drivers/onyx_bootinfo/bootinfo.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/onyx_bootinfo/bootinfo.c
+@@ -0,0 +1,166 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Onyx X-MiPort boot-reason compatibility for ACK 6.18. */
++#include <linux/bitops.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/kobject.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/sysfs.h>
++
++static char powerup_input[64];
++static char poweroff_input[64];
++static char override[64];
++static DEFINE_MUTEX(override_lock);
++static struct kobject *bootinfo_kobj;
++
++/* Build this object as bootinfo so built-in parameters have the bootinfo. prefix. */
++module_param_string(pureason, powerup_input, sizeof(powerup_input), 0644);
++module_param_string(pdreason, poweroff_input, sizeof(poweroff_input), 0644);
++
++static const char * const reset_names[] = {
++	"wdog", "kpanic", "reboot", "other", "dm_verity_enforcing",
++	"dm_verity_logging", "dm_verity_keysclear",
++};
++static const char * const poweroff_names[] = {
++	"soft", "ps_hold", "pmic_wd", "gp2", "gp1", "kpd_and_resin",
++	"resin", "long_power_key",
++};
++
++static const char *decode_powerup(unsigned int up, unsigned int down)
++{
++	unsigned int high = up >> 16;
++	unsigned int index;
++
++	if (high && ((up & BIT(8)) || ((up & BIT(0)) && (down & BIT(1))))) {
++		index = __ffs(high);
++		if (index < ARRAY_SIZE(reset_names))
++			return reset_names[index];
++		/* The stock branch maps high bit 7 to the same label as bit 2. */
++		if (index == 7)
++			return "reboot";
++	}
++
++	if (down & BIT(7))
++		return "long_power_key";
++	if (up & BIT(0))
++		return "hw_reset";
++	if (up & BIT(1))
++		return "smpl";
++	if (up & BIT(2))
++		return "rtc";
++	if (up & BIT(4))
++		return "usb_chg";
++	if (up & BIT(3))
++		return "dc_chg";
++	if (up & BIT(7))
++		return "keypad";
++	if (up & BIT(5))
++		return "pon1";
++	return "unknown reboot";
++}
++
++static const char *decode_poweroff(unsigned int down)
++{
++	down &= 0xff;
++	return down ? poweroff_names[__ffs(down)] : "unknown reboot";
++}
++
++static unsigned int parse_reason(const char *text)
++{
++	unsigned int value;
++
++	return kstrtouint(text, 16, &value) ? 0 : value;
++}
++
++static unsigned int read_reason(const char *text)
++{
++	unsigned int value;
++
++	kernel_param_lock(THIS_MODULE);
++	value = parse_reason(text);
++	kernel_param_unlock(THIS_MODULE);
++	return value;
++}
++
++static ssize_t powerup_reason_show(struct kobject *kobj,
++				   struct kobj_attribute *attr, char *buf)
++{
++	unsigned int up, down;
++	ssize_t bytes;
++
++	kernel_param_lock(THIS_MODULE);
++	up = parse_reason(powerup_input);
++	down = parse_reason(poweroff_input);
++	kernel_param_unlock(THIS_MODULE);
++	mutex_lock(&override_lock);
++	bytes = sysfs_emit(buf, "%s\n", override[0] ? override : decode_powerup(up, down));
++	mutex_unlock(&override_lock);
++	return bytes;
++}
++
++static ssize_t powerup_reason_store(struct kobject *kobj,
++				    struct kobj_attribute *attr,
++				    const char *buf, size_t count)
++{
++	char value[sizeof(override)];
++
++	/* Preserve the token interface with a bounded copy. */
++	if (sscanf(buf, "%63s", value) == 1) {
++		mutex_lock(&override_lock);
++		strscpy(override, value, sizeof(override));
++		mutex_unlock(&override_lock);
++	}
++	return count;
++}
++
++static ssize_t powerup_reason_details_show(struct kobject *kobj,
++					   struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "0x%x\n", read_reason(powerup_input));
++}
++
++static ssize_t poweroff_reason_show(struct kobject *kobj,
++				    struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%s\n", decode_poweroff(read_reason(poweroff_input)));
++}
++
++static ssize_t poweroff_reason_details_show(struct kobject *kobj,
++					    struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "0x%x\n", read_reason(poweroff_input));
++}
++
++static struct kobj_attribute powerup_reason_attr = __ATTR_RW(powerup_reason);
++static struct kobj_attribute powerup_reason_details_attr =
++	__ATTR(powerup_reason_details, 0644, powerup_reason_details_show, NULL);
++static struct kobj_attribute poweroff_reason_attr =
++	__ATTR(poweroff_reason, 0644, poweroff_reason_show, NULL);
++static struct kobj_attribute poweroff_reason_details_attr =
++	__ATTR(poweroff_reason_details, 0644, poweroff_reason_details_show, NULL);
++
++static struct attribute *bootinfo_attrs[] = {
++	&powerup_reason_attr.attr,
++	&powerup_reason_details_attr.attr,
++	&poweroff_reason_attr.attr,
++	&poweroff_reason_details_attr.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(bootinfo);
++
++static int __init bootinfo_init(void)
++{
++	int ret;
++
++	bootinfo_kobj = kobject_create_and_add("bootinfo", NULL);
++	if (!bootinfo_kobj)
++		return -ENOMEM;
++	ret = sysfs_create_groups(bootinfo_kobj, bootinfo_groups);
++	if (ret)
++		kobject_put(bootinfo_kobj);
++	return ret;
++}
++module_init(bootinfo_init);
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("Onyx boot reason sysfs compatibility");
