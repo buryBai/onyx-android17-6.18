@@ -85,7 +85,7 @@ def main():
     apply_overlay(source)
     apply_cmillet(source, 'b45e80f38be9ede428893f8813fbd3afdddedd69b72a2bf8e9bb18432aa82b8e')
     apply_cirrus(source, 'a2e0d35c5873be4af13b48736b382b3cc8ae7765c3976fce5b4fd91f161e72ae')
-    apply_bootinfo(source, '3e1343bffdcf13b42d1c1092d688e55560255f7203ea86a5d14037ab41c19da9')
+    apply_bootinfo(source, '4111f5238a2cef6db0317c7fdefaa68fa2703201d81d84122cfe03f2c5814e4b')
     print('Applied TLS config, module output and verified Common replay inputs.', flush=True)
     if args.workspace:
         subprocess.run([sys.executable, str(source / 'port/rom/build.py'), '--source', str(source),

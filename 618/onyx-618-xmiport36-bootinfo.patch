@@ -12,11 +12,14 @@ diff --git a/drivers/Kconfig b/drivers/Kconfig
 diff --git a/drivers/Makefile b/drivers/Makefile
 --- a/drivers/Makefile
 +++ b/drivers/Makefile
-@@ -199,3 +199,4 @@
- 
- obj-$(CONFIG_DIBS)		+= dibs/
- obj-$(CONFIG_S390)		+= s390/
-+obj-$(CONFIG_ONYX_BOOTINFO) += onyx_bootinfo/
+@@ -180,6 +180,7 @@
+ obj-$(CONFIG_HISI_PTT)		+= hwtracing/ptt/
+ obj-y				+= android/
+ obj-$(CONFIG_MILLET)		+= millet/
++obj-$(CONFIG_ONYX_BOOTINFO)	+= onyx_bootinfo/
+ obj-$(CONFIG_NVMEM)		+= nvmem/
+ obj-$(CONFIG_NOMOUNT)		+= nomount/
+ obj-$(CONFIG_FPGA)		+= fpga/
 diff --git a/drivers/onyx_bootinfo/Kconfig b/drivers/onyx_bootinfo/Kconfig
 new file mode 100644
 --- /dev/null
