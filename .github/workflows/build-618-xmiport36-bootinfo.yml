@@ -36,10 +36,11 @@ jobs:
         env:
           KONOHA_CI_REVISION: 07b528997741690312b68d97cb75e95eb7e54366
         run: |
-          python3 618/build-onyx-618-xmiport36-bootinfo.py onyx-upstream-source \
+          set -o pipefail
+          python3 -u 618/build-onyx-618-xmiport36-bootinfo.py onyx-upstream-source \
             --workspace "$RUNNER_TEMP/onyx-hyperos-work" \
             --output "$RUNNER_TEMP/onyx-hyperos-export" \
-            --jobs "$KONOHA_BUILD_JOBS" --memory-mb "$KONOHA_BUILD_MEMORY_MB"
+            --jobs "$KONOHA_BUILD_JOBS" --memory-mb "$KONOHA_BUILD_MEMORY_MB" 2>&1 | tee "$RUNNER_TEMP/bootinfo-ci-console.log"
       - name: Archive ROM integration output
         shell: bash
         run: |
@@ -85,6 +86,8 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: onyx-6.18.66-xmiport36-bootinfo-build-failure
-          path: ${{ runner.temp }}/onyx-hyperos-work/*/artifacts/*/build.log
+          path: |
+            ${{ runner.temp }}/bootinfo-ci-console.log
+            ${{ runner.temp }}/onyx-hyperos-work/*/artifacts/*/build.log
           if-no-files-found: warn
           retention-days: 7
