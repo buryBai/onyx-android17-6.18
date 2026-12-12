@@ -1,0 +1,103 @@
+diff --git a/drivers/millet/millet_binder.c b/drivers/millet/millet_binder.c
+--- a/drivers/millet/millet_binder.c
++++ b/drivers/millet/millet_binder.c
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: GPL-2.0-only
++#include <linux/build_bug.h>
+ #include <linux/cred.h>
+ #include <linux/list.h>
+ #include <linux/mutex.h>
+@@ -108,12 +109,24 @@
+ 	millet_report_binder_common(target_proc, proc, thread, tr, true);
+ }
+ 
++/* Wire offsets are relative to the payload, after the Netlink header. */
++static_assert(sizeof(struct millet_userconf) == 0x50);
++static_assert(offsetof(struct millet_userconf, mod.binder_st.uid) == 0x48);
++static_assert(sizeof(struct millet_msg) == 0x90);
++static_assert(offsetof(struct millet_msg, uid) == 0x20);
++static_assert(offsetof(struct millet_msg, mod.k_binder_stat.pid) == 0x70);
++static_assert(offsetof(struct millet_msg, mod.k_binder_stat.tid) == 0x74);
++static_assert(offsetof(struct millet_msg, mod.k_binder_stat.reason) == 0x78);
++
++/* X-MiPort 36 expects one boolean status reply for a UID. */
+ static void millet_binder_query_stat(const struct millet_userconf *uc, u32 src_pid)
+ {
+ 	struct hlist_head *procs = READ_ONCE(g_binder_procs);
+ 	struct mutex *procs_lock;
+ 	struct binder_proc *proc;
++	struct millet_msg msg;
+ 	u32 target_uid = uc->mod.binder_st.uid;
++	bool busy = false;
+ 
+ 	if (!procs)
+ 		return;
+@@ -125,55 +138,29 @@
+ 
+ 	mutex_lock(procs_lock);
+ 	hlist_for_each_entry(proc, procs, proc_node) {
+-		enum millet_binder_stat st = BINDER_IN_IDLE;
+-		s32 busy_tid = 0;
+ 		struct rb_node *n;
+-		u32 puid;
+ 
+-		if (proc->is_dead || !proc->cred)
+-			continue;
+-
+-		puid = from_kuid_munged(&init_user_ns, proc->cred->uid);
+-		if (puid != target_uid)
++		if (proc->is_dead || !proc->cred ||
++		    from_kuid_munged(&init_user_ns, proc->cred->uid) != target_uid)
+ 			continue;
+ 
+ 		spin_lock(&proc->inner_lock);
+-		if (proc->outstanding_txns > 0 || !list_empty(&proc->todo))
+-			st = BINDER_PROC_IN_BUSY;
++		busy = proc->outstanding_txns > 0 || !list_empty(&proc->todo);
++		for (n = rb_first(&proc->threads); n && !busy; n = rb_next(n)) {
++			struct binder_thread *thread = rb_entry(n, struct binder_thread, rb_node);
+ 
+-		for (n = rb_first(&proc->threads); n; n = rb_next(n)) {
+-			struct binder_thread *th =
+-				rb_entry(n, struct binder_thread, rb_node);
+-
+-			if (th->transaction_stack) {
+-				st = BINDER_IN_TRANSACTION;
+-				busy_tid = th->pid;
+-				break;
+-			}
+-			if (!list_empty(&th->todo)) {
+-				st = BINDER_THREAD_IN_BUSY;
+-				busy_tid = th->pid;
+-			}
++			busy = thread->transaction_stack || !list_empty(&thread->todo);
+ 		}
+ 		spin_unlock(&proc->inner_lock);
+-
+-		if (st != BINDER_IN_IDLE) {
+-			struct millet_msg msg;
+-
+-			/*
+-			 * Deliver via owner=BINDER_TYPE because millet_monitor
+-			 * epoll-listens on SIG/BINDER/PKG sockets and dispatches
+-			 * by msg.type (BINDER_ST_TYPE -> reportBinderState).
+-			 */
+-			millet_fill_common(&msg, BINDER_ST_TYPE, BINDER_TYPE,
+-					   MSG_TO_USER, target_uid);
+-			msg.mod.k_binder_stat.pid = proc->pid;
+-			msg.mod.k_binder_stat.tid = busy_tid ? busy_tid : proc->pid;
+-			msg.mod.k_binder_stat.reason = (u32)st;
+-			millet_sendmsg(&msg);
+-		}
++		if (busy)
++			break;
+ 	}
+ 	mutex_unlock(procs_lock);
++
++	millet_fill_common(&msg, BINDER_ST_TYPE, BINDER_TYPE, MSG_TO_USER, target_uid);
++	msg.mod.k_binder_stat.pid = task_pid_nr(current);
++	msg.mod.k_binder_stat.reason = busy;
++	millet_sendmsg(&msg);
+ }
+ 
+ int millet_binder_init(void)
