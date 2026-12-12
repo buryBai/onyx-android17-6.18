@@ -1,0 +1,37 @@
+diff --git a/block/elevator.c b/block/elevator.c
+--- a/block/elevator.c
++++ b/block/elevator.c
+@@ -807,6 +807,15 @@
+ 	elv_iosched_load_module(ctx.name);
+ 	ctx.type = elevator_find_get(ctx.name);
+ 
++	/* Keep the normal lookup and module request ahead of this ROM fallback. */
++	if (IS_ENABLED(CONFIG_ONYX_XMIPORT36_CPQ_COMPAT) &&
++	    !ctx.type && !strcmp(ctx.name, "cpq")) {
++		ctx.name = "mq-deadline";
++		ctx.type = elevator_find_get(ctx.name);
++		if (!ctx.type)
++			return -EINVAL;
++	}
++
+ 	/*
+ 	 * Use trylock to avoid circular lock dependency with kernfs active
+ 	 * reference during concurrent disk deletion:
+diff --git a/block/Kconfig.iosched b/block/Kconfig.iosched
+--- a/block/Kconfig.iosched
++++ b/block/Kconfig.iosched
+@@ -6,6 +6,14 @@
+ 	default y
+ 	help
+ 	  MQ version of the deadline IO scheduler.
++
++config ONYX_XMIPORT36_CPQ_COMPAT
++	bool "Onyx X-MiPort 36 CPQ scheduler selection compatibility"
++	depends on MQ_IOSCHED_DEADLINE = y
++	help
++	  Allow this ROM's init and performance service to select the built-in
++	  mq-deadline scheduler by writing cpq when CPQ is unavailable.
++	  CPQ-specific blkio settings are unsupported by this option.
+ 
+ config MQ_IOSCHED_KYBER
+ 	tristate "Kyber I/O scheduler"
