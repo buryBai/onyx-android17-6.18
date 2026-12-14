@@ -1,0 +1,412 @@
+diff --git a/bazel/modules_private.bzl b/bazel/modules_private.bzl
+--- a/bazel/modules_private.bzl
++++ b/bazel/modules_private.bzl
+@@ -104,6 +104,7 @@
+     "crypto/camellia_generic.ko",
+     "crypto/krb5/krb5.ko",
+     "crypto/krb5enc.ko",
++    "drivers/android/dump_binder.ko",
+     "drivers/bluetooth/btintel.ko",
+     "drivers/bluetooth/btrtl.ko",
+     "drivers/bluetooth/btusb.ko",
+diff --git a/drivers/android/Kconfig b/drivers/android/Kconfig
+--- a/drivers/android/Kconfig
++++ b/drivers/android/Kconfig
+@@ -14,6 +14,13 @@
+ 	  This means one Android process can call a method/routine in another
+ 	  Android process, using Binder to identify, invoke and pass arguments
+ 	  between said processes.
++
++config ONYX_XMIPORT36_DUMP_BINDER
++	tristate "Onyx X-MiPort 36 Binder async budget monitor"
++	depends on ANDROID_BINDER_IPC && PROC_FS
++	help
++	  Build the dump_binder module for the HyperOS system_server monitor.
++	  Only asynchronous buffer budget statistics are reported.
+ 
+ config ANDROID_BINDER_IPC_RUST
+ 	tristate "Rust version of Android Binder IPC Driver"
+diff --git a/drivers/android/Makefile b/drivers/android/Makefile
+--- a/drivers/android/Makefile
++++ b/drivers/android/Makefile
+@@ -3,6 +3,7 @@
+ 
+ obj-$(CONFIG_ANDROID_BINDERFS)		+= binderfs.o
+ obj-$(CONFIG_ANDROID_BINDER_IPC)	+= binder.o binder_alloc.o binder_netlink.o binder_pick.o
++obj-$(CONFIG_ONYX_XMIPORT36_DUMP_BINDER)	+= dump_binder.o
+ obj-$(CONFIG_ANDROID_BINDER_ALLOC_KUNIT_TEST)	+= tests/
+ obj-y	+= binder/
+ obj-$(CONFIG_ANDROID_VENDOR_HOOKS) += vendor_hooks.o
+diff --git a/drivers/android/binder.c b/drivers/android/binder.c
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -43,6 +43,7 @@
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
+ #include <linux/fdtable.h>
++#include <linux/cred.h>
+ #include <linux/file.h>
+ #include <linux/freezer.h>
+ #include <linux/fs.h>
+@@ -50,6 +51,7 @@
+ #include <linux/miscdevice.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/notifier.h>
+ #include <linux/nsproxy.h>
+ #include <linux/poll.h>
+ #include <linux/debugfs.h>
+@@ -78,6 +80,7 @@
+ #include "binder_pick.h"
+ #include "binder_netlink.h"
+ #include "binder_internal.h"
++#include "onyx_binder_budget.h"
+ #include "binder_trace.h"
+ #include <trace/hooks/binder.h>
+ 
+@@ -3025,6 +3028,59 @@
+ 	return NULL;
+ }
+ 
++#if IS_ENABLED(CONFIG_ONYX_XMIPORT36_DUMP_BINDER)
++static ATOMIC_NOTIFIER_HEAD(onyx_binder_budget_chain);
++
++int onyx_binder_budget_register(struct notifier_block *notifier)
++{
++	return atomic_notifier_chain_register(&onyx_binder_budget_chain, notifier);
++}
++EXPORT_SYMBOL_GPL(onyx_binder_budget_register);
++
++int onyx_binder_budget_unregister(struct notifier_block *notifier)
++{
++	return atomic_notifier_chain_unregister(&onyx_binder_budget_chain, notifier);
++}
++EXPORT_SYMBOL_GPL(onyx_binder_budget_unregister);
++
++/* Readers take no Binder locks. Keep publications ordered by alloc->mutex. */
++static void onyx_binder_report_budget(struct binder_proc *proc, bool released)
++{
++	struct binder_alloc *alloc = &proc->alloc;
++	struct onyx_binder_budget budget = { .cookie = proc };
++
++	if (!rcu_access_pointer(onyx_binder_budget_chain.head) ||
++	    !uid_eq(proc->cred->euid, KUIDT_INIT(1000)) ||
++	    strcmp(proc->context->name, "binder"))
++		return;
++
++	guard(mutex)(&alloc->mutex);
++	if (!released && !smp_load_acquire(&alloc->mapped))
++		return;
++	budget.tgid = get_task_pid(proc->tsk, PIDTYPE_TGID);
++	if (!released && budget.tgid) {
++		budget.buffer_size = alloc->buffer_size;
++		budget.free_async_space = alloc->free_async_space;
++	}
++	atomic_notifier_call_chain(&onyx_binder_budget_chain, 0, &budget);
++	put_pid(budget.tgid);
++}
++#else
++static inline void onyx_binder_report_budget(struct binder_proc *proc, bool released)
++{
++}
++#endif
++
++static void binder_free_proc_buffer(struct binder_proc *proc,
++				    struct binder_buffer *buffer)
++{
++	bool async = buffer->async_transaction;
++
++	binder_alloc_free_buf(&proc->alloc, buffer);
++	if (async)
++		onyx_binder_report_budget(proc, false);
++}
++
+ /**
+  * binder_proc_transaction() - sends a transaction to a process and wakes it up
+  * @t:		transaction to send
+@@ -3123,6 +3179,8 @@
+ 	proc->outstanding_txns++;
+ 	binder_inner_proc_unlock(proc);
+ 	binder_node_unlock(node);
++	if (oneway)
++		onyx_binder_report_budget(proc, false);
+ 
+ 	/*
+ 	 * To reduce potential contention, free the outdated transaction and
+@@ -3135,7 +3193,7 @@
+ 		buffer->transaction = NULL;
+ 		trace_binder_transaction_update_buffer_release(buffer);
+ 		binder_release_entire_buffer(proc, NULL, buffer, true);
+-		binder_alloc_free_buf(&proc->alloc, buffer);
++		binder_free_proc_buffer(proc, buffer);
+ 		binder_free_txn_fixups(t_outdated);
+ 		kfree(t_outdated);
+ 		binder_stats_deleted(BINDER_STAT_TRANSACTION);
+@@ -4086,7 +4144,7 @@
+ 		binder_dec_node_tmpref(target_node);
+ 	target_node = NULL;
+ 	t->buffer->transaction = NULL;
+-	binder_alloc_free_buf(&target_proc->alloc, t->buffer);
++	binder_free_proc_buffer(target_proc, t->buffer);
+ err_binder_alloc_buf_failed:
+ err_bad_extra_size:
+ 	if (lsmctx.context)
+@@ -4362,7 +4420,7 @@
+ 			has_transaction);
+ 	trace_binder_transaction_buffer_release(buffer);
+ 	binder_release_entire_buffer(proc, thread, buffer, is_failure);
+-	binder_alloc_free_buf(&proc->alloc, buffer);
++	binder_free_proc_buffer(proc, buffer);
+ }
+ 
+ static int binder_thread_write(struct binder_proc *proc,
+@@ -5576,6 +5634,7 @@
+ {
+ 	struct binder_device *device;
+ 
++	onyx_binder_report_budget(proc, true);
+ 	BUG_ON(!list_empty(&proc->todo));
+ 	BUG_ON(!list_empty(&proc->delivered_death));
+ 	if (proc->outstanding_txns)
+diff --git a/drivers/android/dump_binder.c b/drivers/android/dump_binder.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/android/dump_binder.c
+@@ -0,0 +1,211 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/cred.h>
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/notifier.h>
++#include <linux/pid.h>
++#include <linux/poll.h>
++#include <linux/proc_fs.h>
++#include <linux/rcupdate.h>
++#include <linux/sched/signal.h>
++#include <linux/seq_file.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <linux/uidgid.h>
++
++#include "onyx_binder_budget.h"
++
++#define ANDROID_SYSTEM_UID 1000
++
++struct pressure_state {
++	struct pid *tgid;
++	const void *low_allocator;
++	size_t buffer_size;
++	size_t free_async_space;
++	bool pending;
++};
++
++static struct pressure_state pressure;
++static DEFINE_SPINLOCK(pressure_lock);
++static DEFINE_MUTEX(control_lock);
++static DECLARE_WAIT_QUEUE_HEAD(pressure_wait);
++static struct proc_dir_entry *pressure_entry;
++
++static int report_budget(struct notifier_block *notifier, unsigned long action,
++			 void *data)
++{
++	const struct onyx_binder_budget *budget = data;
++	const bool low = budget->buffer_size &&
++		budget->free_async_space <= budget->buffer_size / 10;
++	bool changed = false;
++
++	spin_lock(&pressure_lock);
++	if (!pressure.tgid)
++		goto out;
++	if (low && pressure.tgid == budget->tgid &&
++	    (!pressure.low_allocator || pressure.low_allocator == budget->cookie)) {
++		changed = !pressure.low_allocator;
++		pressure.low_allocator = budget->cookie;
++		pressure.buffer_size = budget->buffer_size;
++		pressure.free_async_space = budget->free_async_space;
++	} else if (!low && pressure.low_allocator && pressure.low_allocator == budget->cookie) {
++		pressure.low_allocator = NULL;
++		changed = true;
++	}
++	pressure.pending |= changed;
++out:
++	spin_unlock(&pressure_lock);
++	if (changed)
++		wake_up_interruptible_poll(&pressure_wait, EPOLLIN);
++	return NOTIFY_OK;
++}
++
++static struct notifier_block budget_notifier = {
++	.notifier_call = report_budget,
++};
++
++static int monitor_show(struct seq_file *seq, void *unused)
++{
++	size_t buffer_size, free_async_space;
++	bool enabled, low;
++	pid_t pid;
++
++	spin_lock(&pressure_lock);
++	enabled = pressure.tgid != NULL;
++	pid = pid_nr(pressure.tgid);
++	low = pressure.low_allocator != NULL;
++	buffer_size = pressure.buffer_size;
++	free_async_space = pressure.free_async_space;
++	pressure.pending = false;
++	spin_unlock(&pressure_lock);
++
++	if (!enabled || !low) {
++		seq_printf(seq, "%s\n", enabled ? "binder free_async_space is sufficient" :
++			   "monitor not start");
++	} else {
++		seq_printf(seq, "proc info pid: %d, process_name: system_server, oneway_spam_suspect_pid:0\n",
++			   pid);
++		seq_printf(seq, "alloc info buffer_size: %zu, free_async_space: %zu, total_alloc_size: %zu, valid_buffer_size:0\n",
++			   buffer_size, free_async_space,
++			   buffer_size / 2 - free_async_space);
++	}
++	return 0;
++}
++
++static int monitor_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, monitor_show, NULL);
++}
++
++static __poll_t monitor_poll(struct file *file, struct poll_table_struct *wait)
++{
++	__poll_t events;
++
++	poll_wait(file, &pressure_wait, wait);
++	spin_lock(&pressure_lock);
++	events = pressure.pending ? EPOLLIN : 0;
++	spin_unlock(&pressure_lock);
++	return events;
++}
++
++/* control_lock serializes notifier registration and the PID reference. */
++static void monitor_stop(void)
++{
++	struct pid *old;
++
++	spin_lock(&pressure_lock);
++	old = pressure.tgid;
++	pressure = (struct pressure_state) {};
++	spin_unlock(&pressure_lock);
++	if (old) {
++		onyx_binder_budget_unregister(&budget_notifier);
++		put_pid(old);
++	}
++}
++
++static int monitor_start(void)
++{
++	struct pid *tgid = get_task_pid(current, PIDTYPE_TGID);
++	int ret;
++
++	if (!tgid)
++		return -ESRCH;
++	if (pressure.tgid == tgid) {
++		put_pid(tgid);
++		return 0;
++	}
++
++	monitor_stop();
++	ret = onyx_binder_budget_register(&budget_notifier);
++	if (ret) {
++		put_pid(tgid);
++		return ret;
++	}
++	spin_lock(&pressure_lock);
++	pressure.tgid = tgid;
++	spin_unlock(&pressure_lock);
++	return 0;
++}
++
++static ssize_t monitor_write(struct file *file, const char __user *input,
++			     size_t size, loff_t *pos)
++{
++	char comm[TASK_COMM_LEN];
++	char command[2];
++	int ret = 0;
++
++	if (!uid_eq(current_euid(), KUIDT_INIT(ANDROID_SYSTEM_UID)) ||
++	    strcmp(get_task_comm(comm, current->group_leader), "system_server"))
++		return -EPERM;
++	if (!size || size > sizeof(command))
++		return -EINVAL;
++	if (copy_from_user(command, input, size))
++		return -EFAULT;
++	if ((size == 2 && command[1] != '\n') ||
++	    (command[0] != '0' && command[0] != '1'))
++		return -EINVAL;
++
++	mutex_lock(&control_lock);
++	if (command[0] == '1')
++		ret = monitor_start();
++	else
++		monitor_stop();
++	mutex_unlock(&control_lock);
++	return ret ? ret : (ssize_t)size;
++}
++
++static const struct proc_ops pressure_ops = {
++	.proc_open = monitor_open,
++	.proc_read = seq_read,
++	.proc_write = monitor_write,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++	.proc_poll = monitor_poll,
++};
++
++static int __init dump_binder_init(void)
++{
++	pressure_entry = proc_create("mi_bindermeminfo", 0600, NULL, &pressure_ops);
++	if (!pressure_entry)
++		return -ENOMEM;
++	proc_set_user(pressure_entry, KUIDT_INIT(ANDROID_SYSTEM_UID),
++		      KGIDT_INIT(ANDROID_SYSTEM_UID));
++	return 0;
++}
++
++static void __exit dump_binder_exit(void)
++{
++	proc_remove(pressure_entry);
++	mutex_lock(&control_lock);
++	monitor_stop();
++	mutex_unlock(&control_lock);
++	wake_up_pollfree(&pressure_wait);
++	synchronize_rcu();
++}
++
++module_init(dump_binder_init);
++module_exit(dump_binder_exit);
++MODULE_DESCRIPTION("Onyx HyperOS Binder async buffer pressure monitor");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/android/onyx_binder_budget.h b/drivers/android/onyx_binder_budget.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/android/onyx_binder_budget.h
+@@ -0,0 +1,21 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _ONYX_BINDER_BUDGET_H
++#define _ONYX_BINDER_BUDGET_H
++
++#include <linux/types.h>
++
++struct notifier_block;
++struct pid;
++
++/* Valid for the duration of the notification. A zero size signals release. */
++struct onyx_binder_budget {
++	struct pid *tgid;
++	const void *cookie; /* Opaque allocator identity. Never dereference. */
++	size_t buffer_size;
++	size_t free_async_space;
++};
++
++int onyx_binder_budget_register(struct notifier_block *notifier);
++int onyx_binder_budget_unregister(struct notifier_block *notifier);
++
++#endif
