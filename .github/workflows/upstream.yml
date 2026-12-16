@@ -1,8 +1,6 @@
 name: Track Android 17 6.18 LTS and KernelSU Next dev
 
 on:
-  schedule:
-    - cron: '0 5 * * *'
   workflow_dispatch:
 
 permissions:
