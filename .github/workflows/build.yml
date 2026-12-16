@@ -2,8 +2,6 @@ name: Build Android 17 6.18 GKI and Onyx modules
 run-name: Build ${{ inputs.source_ref || 'android17-6.18-lts' }}${{ inputs.source_revision && format(' @ {0}', inputs.source_revision) || '' }}${{ inputs.kernelsu_revision && format(' / KSU {0}', inputs.kernelsu_revision) || '' }}${{ inputs.diagnostic && ' (QDSS diagnostic)' || '' }}
 
 on:
-  push:
-    branches: [ci]
   workflow_dispatch:
     inputs:
       source_ref:
