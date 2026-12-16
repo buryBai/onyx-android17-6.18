@@ -1,0 +1,192 @@
+diff --git a/drivers/soc/xiaomi/readahead/onyx_readahead.c b/drivers/soc/xiaomi/readahead/onyx_readahead.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/soc/xiaomi/readahead/onyx_readahead.c
+@@ -0,0 +1,187 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/bitmap.h>
++#include <linux/cgroup.h>
++#include <linux/cred.h>
++#include <linux/fs.h>
++#include <linux/kernfs.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/pagemap.h>
++#include <linux/sched/prio.h>
++#include <linux/vmstat.h>
++#include <trace/hooks/mm.h>
++
++#define FIRST_APP_UID 10000U
++#define FAULT_AROUND_BITS 512
++/* The pinned ACK declares this value in the private fs/erofs header. */
++#define ONYX_EROFS_SUPER_MAGIC 0xe0f5e1e2UL
++
++static bool enable = true;
++static bool ra_close_large_folio_enable = true;
++static DECLARE_BITMAP(fault_around_bitmap, FAULT_AROUND_BITS);
++static unsigned long free_pages_high __ro_after_init;
++
++module_param(enable, bool, 0600);
++MODULE_PARM_DESC(enable, "Reduce readahead for background tasks under memory pressure");
++module_param(ra_close_large_folio_enable, bool, 0600);
++MODULE_PARM_DESC(ra_close_large_folio_enable, "Use fallback readahead for EROFS");
++
++static int fault_around_set(const char *value, const struct kernel_param *kp)
++{
++	unsigned int uid, bit;
++	int err;
++
++	err = kstrtouint(value, 10, &uid);
++	if (err)
++		return err;
++	if (!uid) {
++		for (bit = 0; bit < FAULT_AROUND_BITS; bit++)
++			clear_bit(bit, fault_around_bitmap);
++		return 0;
++	}
++	if (uid < FIRST_APP_UID)
++		return -EINVAL;
++	bit = uid % FIRST_APP_UID;
++	if (bit >= FAULT_AROUND_BITS)
++		return -ENOSPC;
++	set_bit(bit, fault_around_bitmap);
++	return 0;
++}
++
++static int fault_around_get(char *buf, const struct kernel_param *kp)
++{
++	unsigned int bit;
++	int used = 0;
++
++	for (bit = 0; bit < FAULT_AROUND_BITS; bit++) {
++		if (!test_bit(bit, fault_around_bitmap))
++			continue;
++		used += scnprintf(buf + used, PAGE_SIZE - used, "%u\n",
++				  FIRST_APP_UID + bit);
++	}
++	return used;
++}
++
++static const struct kernel_param_ops fault_around_ops = {
++	.set = fault_around_set,
++	.get = fault_around_get,
++};
++module_param_cb(fault_around, &fault_around_ops, NULL, 0660);
++MODULE_PARM_DESC(fault_around, "UID to disable fault-around for, or 0 to clear the list");
++
++static bool trim_background_readahead(void)
++{
++	struct cgroup_subsys_state *css;
++	const char *name;
++	bool background = false;
++
++	if (!READ_ONCE(enable) || READ_ONCE(current->prio) < MAX_RT_PRIO ||
++	    global_zone_page_state(NR_FREE_PAGES) >= free_pages_high)
++		return false;
++
++	rcu_read_lock();
++	css = task_css(current, cpuset_cgrp_id);
++	if (css && css->cgroup->kn) {
++		name = rcu_dereference(css->cgroup->kn->name);
++		background = name && !strcmp(name, "background");
++	}
++	rcu_read_unlock();
++	return background;
++}
++
++static void adjust_readahead(void *unused, struct readahead_control *ractl,
++			     unsigned long *max_pages)
++{
++	unsigned long half = ractl->ra->ra_pages / 2;
++
++	if (half && *max_pages > half && trim_background_readahead())
++		*max_pages = half;
++}
++
++static void adjust_readaround(void *unused, unsigned int ra_pages, pgoff_t pgoff,
++			      pgoff_t *start, unsigned int *size, unsigned int *async_size)
++{
++	pgoff_t new_start;
++	unsigned int quarter = ra_pages / 4;
++	unsigned int half = ra_pages / 2;
++
++	/* Keep executable mappings and windows already tuned by another hook. */
++	if (ra_pages < 8 || *size != ra_pages || *async_size != quarter ||
++	    *start > pgoff || !trim_background_readahead())
++		return;
++
++	/* Apply the smaller window inside the one bounded by filemap.c. */
++	new_start = pgoff > quarter ? pgoff - quarter : 0;
++	new_start = max(new_start, *start);
++	if (new_start - *start > ra_pages - half || pgoff - new_start >= half)
++		return;
++	*start = new_start;
++	*size = half;
++	*async_size = ra_pages / 8;
++}
++
++static void bypass_large_folio(void *unused, struct readahead_control *ractl,
++			       struct file_ra_state *ra, int new_order, gfp_t *gfp,
++			       bool *bypass)
++{
++	if (READ_ONCE(ra_close_large_folio_enable) &&
++	    ractl->mapping->host->i_sb->s_magic == ONYX_EROFS_SUPER_MAGIC)
++		*bypass = true;
++}
++
++static void should_fault_around(void *unused, struct vm_fault *vmf, bool *should_around)
++{
++	unsigned int uid = __kuid_val(current_uid());
++	unsigned int bit = uid % FIRST_APP_UID;
++
++	if (uid < FIRST_APP_UID ||
++	    (bit < FAULT_AROUND_BITS && test_bit(bit, fault_around_bitmap)))
++		*should_around = false;
++}
++
++static int __init dynamic_readahead_init(void)
++{
++	pg_data_t *pgdat = NODE_DATA(0);
++	int err, zone;
++
++	if (IS_ENABLED(CONFIG_NUMA))
++		return -EOPNOTSUPP;
++	for (zone = 0; zone < MAX_NR_ZONES; zone++)
++		free_pages_high += high_wmark_pages(&pgdat->node_zones[zone]);
++
++	err = register_trace_android_vh_ra_tuning_max_page(adjust_readahead, NULL);
++	if (err)
++		return err;
++	err = register_trace_android_vh_tune_mmap_readaround(adjust_readaround, NULL);
++	if (err)
++		goto unregister_readahead;
++	err = register_trace_android_vh_page_cache_ra_order_bypass(bypass_large_folio, NULL);
++	if (err)
++		goto unregister_readaround;
++	err = register_trace_android_vh_should_fault_around(should_fault_around, NULL);
++	if (!err)
++		return 0;
++
++	unregister_trace_android_vh_page_cache_ra_order_bypass(bypass_large_folio, NULL);
++unregister_readaround:
++	unregister_trace_android_vh_tune_mmap_readaround(adjust_readaround, NULL);
++unregister_readahead:
++	unregister_trace_android_vh_ra_tuning_max_page(adjust_readahead, NULL);
++	tracepoint_synchronize_unregister();
++	return err;
++}
++
++static void __exit dynamic_readahead_exit(void)
++{
++	unregister_trace_android_vh_should_fault_around(should_fault_around, NULL);
++	unregister_trace_android_vh_page_cache_ra_order_bypass(bypass_large_folio, NULL);
++	unregister_trace_android_vh_tune_mmap_readaround(adjust_readaround, NULL);
++	unregister_trace_android_vh_ra_tuning_max_page(adjust_readahead, NULL);
++	tracepoint_synchronize_unregister();
++}
++
++module_init(dynamic_readahead_init);
++module_exit(dynamic_readahead_exit);
++
++MODULE_DESCRIPTION("Onyx dynamic readahead for Android 6.18");
++MODULE_LICENSE("GPL");

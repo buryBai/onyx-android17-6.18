@@ -95,7 +95,7 @@ def main():
     apply_cpq_compat(source, 'd10fa5aaca3947eb185e3b9d9450964ed077c3811545d55f090e89fec3bf6def')
     apply_codec(source, '7c54afdf53055e101ec4ff79e4fb2ca79e0a9f3b063dab80ca331b2d184aae02')
     apply_dump_binder(source, '134b15065a35de9d0609136ca7d2e5542e2bef41e652f3b118f3e4cf31b8b41d')
-    apply_fs19xx(source, '175cd2c3979160ccfb6291f33b502cb7f6a7551a956e0555ac319ebb1ece8fe3')
+    apply_fs19xx(source, '6c95054f24236294fb3fe978eca6f741107b0145cedcf188327f63960522c4a5')
     print('Applied X-MiPort 36 source overlays through FS19xx.', flush=True)
     if args.workspace:
         subprocess.run([sys.executable, str(source / 'port/rom/build.py'), '--source', str(source),

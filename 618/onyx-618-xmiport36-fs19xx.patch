@@ -361,7 +361,7 @@ diff --git a/qcom/opensource/audio-kernel/asoc/codecs/fs19xx/fsm-dev.h b/qcom/op
 new file mode 100644
 --- /dev/null
 +++ b/qcom/opensource/audio-kernel/asoc/codecs/fs19xx/fsm-dev.h
-@@ -0,0 +1,846 @@
+@@ -0,0 +1,845 @@
 +/**
 + * Copyright (C) Fourier Semiconductor Inc. 2016-2020. All rights reserved.
 + * 2018-10-16 File created.
@@ -588,7 +588,6 @@ new file mode 100644
 +
 +#define FSM_DEV_MAX   (4)
 +#define FSM_ADDR_BASE (0x34)
-+#define MIN(a, b)     ((a) < (b) ? (a) : (b))
 +#ifndef BIT
 +#define BIT(nr)       (1UL << (nr))
 +#endif
