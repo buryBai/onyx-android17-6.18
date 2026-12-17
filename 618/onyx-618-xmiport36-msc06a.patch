@@ -1,0 +1,1706 @@
+diff --git a/drivers/gpio/onyx_tiantong_msc06a.c b/drivers/gpio/onyx_tiantong_msc06a.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/gpio/onyx_tiantong_msc06a.c
+@@ -0,0 +1,904 @@
++#include <linux/device.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/wait.h>
++#include <linux/types.h>
++#include <linux/device.h>
++#include <linux/gpio.h>
++#include <linux/of.h>
++#include <linux/of_gpio.h>
++#include <linux/gpio/consumer.h>
++#include <linux/of_address.h>
++#include <linux/of_device.h>
++#include <linux/platform_device.h>
++#include <linux/poll.h>
++#include <linux/slab.h>
++#include <linux/pm_wakeirq.h>
++#include <linux/irq.h>
++#include <linux/interrupt.h>
++#include <linux/regulator/consumer.h>
++#include <linux/cdev.h>
++#include <linux/version.h>
++
++
++#define MINOR_NUMBER_COUNT 1
++
++#define TT_IOC_MAGIC 'M'
++#define TT_POWER_ON            _IOWR(TT_IOC_MAGIC, 0, int)
++#define TT_POWER_OFF           _IOWR(TT_IOC_MAGIC, 1, int)
++
++#define TIANTONG_DEV_MODE_MSK (S_IRUSR|S_IWUSR|S_IRGRP|S_IWGRP|S_IROTH) /*664*/
++
++#define XIAOMI_GPIO_TIANTONG_DEVICE_ATTR(_name, _gpio_idx) \
++ \
++static ssize_t gpio_tiantong_get_##_name(struct device *device, \
++        struct device_attribute *attr, char *buf) \
++{ \
++    return gpio_tiantong_get_general(device, _gpio_idx, buf); \
++} \
++ \
++static ssize_t gpio_tiantong_set_##_name(struct device *device, \
++                              struct device_attribute *attr, \
++                              const char *buf, size_t count) \
++{ \
++    return gpio_tiantong_set_general(device, _gpio_idx, buf, count); \
++} \
++ \
++static DEVICE_ATTR(_name, TIANTONG_DEV_MODE_MSK, gpio_tiantong_get_##_name, gpio_tiantong_set_##_name);
++
++#define XIAOMI_TIANTONG_REGULATOR_PWR_DEVICE_ATTR(_name, _regulator_idx) \
++static ssize_t reg_tiantong_pwr_read_##_name(struct device *device, \
++                              struct device_attribute *attr, char *buf) \
++{ \
++    return reg_tiantong_read_general(device, _regulator_idx, buf); \
++} \
++ \
++static ssize_t reg_tiantong_pwr_ctl_##_name(struct device *device, \
++                              struct device_attribute *attr, \
++                              const char *buf, size_t count) \
++{ \
++    return reg_tiantong_set_general(device, _regulator_idx, buf, count); \
++} \
++ \
++static DEVICE_ATTR(_name, TIANTONG_DEV_MODE_MSK, reg_tiantong_pwr_read_##_name, reg_tiantong_pwr_ctl_##_name);
++
++enum {
++    TIANTONG_GPIO_BOOT_MODE0 = 0,
++    TIANTONG_GPIO_BOOT_MODE1,
++    TIANTONG_GPIO_AP_SLEEP_BP,
++    TIANTONG_GPIO_BP_SLEEP_AP,
++    TIANTONG_GPIO_RST,
++    TIANTONG_GPIO_SIM1_EN,
++    TIANTONG_GPIO_SIM2_EN,
++    TIANTONG_GPIO_SIM1_VDD_QC_EN,
++    TIANTONG_GPIO_SIM1_VDD_TT_EN,
++    TIANTONG_GPIO_SIM2_VDD_QC_EN,
++    TIANTONG_GPIO_SIM2_VDD_TT_EN,
++    TIANTONG_GPIO_PA_BOOST_EN,
++    TIANTONG_GPIO_TT_1P8_EN,
++    TIANTONG_GPIO_SP4T_EN,
++    TIANTONG_GPIO_PMIC_EN,
++    TIANTONG_GPIO_PMIC_IRQ,
++    TIANTONG_GPIO_MAX,
++};
++
++static const char * const tiantong_gpio_names[] = {
++    "gpio-boot-mode0",
++    "gpio-boot-mode1",
++    "gpio-ap-sleep-bp",
++    "gpio-bp-sleep-ap",
++    "gpio-rst",
++    "gpio-sim1-en",
++    "gpio-sim2-en",
++    "gpio-sim1-vdd-qc-en",
++    "gpio-sim1-vdd-tt-en",
++    "gpio-sim2-vdd-qc-en",
++    "gpio-sim2-vdd-tt-en",
++    "gpio-pa-boost-en",
++    "gpio-tt-1p8-en",
++    "gpio-sp4t-en",
++    "gpio-pmic-en",
++    "gpio-pmic-irq",
++};
++
++enum {
++    TIANTONG_REG_PWR_CTL_TT_VDD_SW_1P2 = 0,
++    TIANTONG_REG_PWR_CTL_TT_VDD_1P2,
++    TIANTONG_REG_PWR_CTL_TT_BBIC_3P4,
++    TIANTONG_REG_PWR_CTL_TT_VDD_SIM_1P8,
++    TIANTONG_REG_PWR_CTL_TT_VDDIO_SW_1P8,
++    TIANTONG_REG_PWR_CTL_TT_AVDD_1P8,
++    TIANTONG_REG_PWR_CTL_TT_LNA_2P8,
++    TIANTONG_REG_PWR_CTL_TT_VDD_SIM_3P0,
++    TIANTONG_REG_PWR_MAX,
++};
++
++static const char * const tiantong_regulator_name_array[] = {
++    "ttvddsw1p2_vdd",
++    "ttvdd1p2_vdd",
++    "ttbbic3p4_vdd",
++    "ttvddsim1p8_vdd",
++    "ttvddiosw1p8_vdd",
++    "ttavdd1p8_vdd",
++    "ttlna2p8_vdd",
++    "ttvddsim3p0_vdd",
++};
++
++struct regulator_data {
++    int   enable_uv;
++    int   disable_uv;
++};
++
++static struct regulator_data reg_voltage[] = {
++    {1200000, 496000},
++    {1200000, 496000},
++    {3400000, 1504000},
++    {1800000, 1504000},
++    {1800000, 1504000},
++    {1800000, 1504000},
++    {2800000, 1504000},
++    {3000000, 1504000},
++};
++
++struct gpio_data {
++    int irq;
++    int gpio_num;
++    int gpio_status;
++};
++
++struct tiantong_gpio_data {
++    struct device *dev;
++    int debounce_time;
++    int current_irq;
++
++    struct mutex lock;  /* To set/get exported values in sysfs */
++
++    struct delayed_work debounce_work;
++    struct gpio_data *data;
++
++    struct regulator *tt_regulator_array[TIANTONG_REG_PWR_MAX];
++    bool regulator_enabled[TIANTONG_REG_PWR_MAX];
++
++    /* char dev related data */
++    char *driver_name;
++    dev_t tiantong_major;
++    struct class *tiantong_class;
++    struct device chardev;
++    struct cdev cdev;
++    struct fasync_struct *async;
++    bool removed;
++};
++
++
++static ssize_t gpio_tiantong_set_general(struct device *device, int gpio_type, const char *buf, size_t count)
++{
++    int rc = -1;
++    int gpio = 0;
++    struct tiantong_gpio_data *tiantong_data;
++
++    tiantong_data = dev_get_drvdata(device);
++    gpio = tiantong_data->data[gpio_type].gpio_num;
++
++    mutex_lock(&tiantong_data->lock);
++    if (sysfs_streq(buf, "1")) {
++        if (gpio_is_valid(gpio)) {
++            rc = gpio_direction_output(gpio, 1);
++            if (rc) {
++                dev_err(device, "tiantong %s: fail to set gpio %d !\n", __func__, gpio);
++                goto unlock_ret;
++            }
++        } else {
++            dev_err(device, "tiantong %s: unable to get gpio %d!\n", __func__, gpio);
++            rc = -EINVAL;
++        }
++    } else if (sysfs_streq(buf, "0")) {
++        if (gpio_is_valid(gpio)) {
++            rc = gpio_direction_output(gpio, 0);
++            if (rc) {
++                dev_err(device, "tiantong %s: fail to set gpio %d !\n", __func__, gpio);
++                goto unlock_ret;
++            }
++        } else {
++            dev_err(device, "tiantong %s: unable to get gpio %d!\n", __func__, gpio);
++            rc = -EINVAL;
++        }
++    } else {
++        rc = -EINVAL;
++        dev_err(device, "tiantong %s: invalid input %s!only 0 or 1 is valid.\n", __func__, buf);
++    }
++
++unlock_ret:
++    mutex_unlock(&tiantong_data->lock);
++    dev_info(device, "%s, gpio_type [%d] set, rc [%d], buf = %s\n", __func__, gpio_type, rc, buf);
++    if (rc)
++        return rc;
++    return count;
++}
++
++
++
++static ssize_t gpio_tiantong_get_general(struct device *device, int gpio_type, char *buf)
++{
++    int value = -1;
++    int gpio = 0;
++    struct tiantong_gpio_data *tiantong_data;
++    tiantong_data = dev_get_drvdata(device);
++
++    mutex_lock(&tiantong_data->lock);
++    tiantong_data = dev_get_drvdata(device);
++    gpio = tiantong_data->data[gpio_type].gpio_num;
++
++    if (gpio_is_valid(gpio)) {
++        value = gpio_get_value_cansleep(gpio);
++    } else {
++        dev_err(device, "tiantong %s: unable to get gpio %d!\n", __func__, gpio);
++    }
++    mutex_unlock(&tiantong_data->lock);
++
++    dev_info(device, "%s, gpio_type [%d] get, value [%d]\n", __func__, gpio_type, value);
++    if (value < 0)
++        return value;
++
++    return sysfs_emit(buf, "%d\n", value);
++}
++
++
++XIAOMI_GPIO_TIANTONG_DEVICE_ATTR(boot_mode0, TIANTONG_GPIO_BOOT_MODE0)
++XIAOMI_GPIO_TIANTONG_DEVICE_ATTR(boot_mode1, TIANTONG_GPIO_BOOT_MODE1)
++XIAOMI_GPIO_TIANTONG_DEVICE_ATTR(ap_sleep_bp, TIANTONG_GPIO_AP_SLEEP_BP)
++XIAOMI_GPIO_TIANTONG_DEVICE_ATTR(bp_sleep_ap, TIANTONG_GPIO_BP_SLEEP_AP)
++XIAOMI_GPIO_TIANTONG_DEVICE_ATTR(rst, TIANTONG_GPIO_RST)
++XIAOMI_GPIO_TIANTONG_DEVICE_ATTR(sim1_en, TIANTONG_GPIO_SIM1_EN)
++XIAOMI_GPIO_TIANTONG_DEVICE_ATTR(sim2_en, TIANTONG_GPIO_SIM2_EN)
++XIAOMI_GPIO_TIANTONG_DEVICE_ATTR(sim1_vdd_qc_en, TIANTONG_GPIO_SIM1_VDD_QC_EN)
++XIAOMI_GPIO_TIANTONG_DEVICE_ATTR(sim1_vdd_tt_en, TIANTONG_GPIO_SIM1_VDD_TT_EN)
++XIAOMI_GPIO_TIANTONG_DEVICE_ATTR(sim2_vdd_qc_en, TIANTONG_GPIO_SIM2_VDD_QC_EN)
++XIAOMI_GPIO_TIANTONG_DEVICE_ATTR(sim2_vdd_tt_en, TIANTONG_GPIO_SIM2_VDD_TT_EN)
++XIAOMI_GPIO_TIANTONG_DEVICE_ATTR(pa_boost_en, TIANTONG_GPIO_PA_BOOST_EN)
++XIAOMI_GPIO_TIANTONG_DEVICE_ATTR(tt_1p8_en, TIANTONG_GPIO_TT_1P8_EN)
++XIAOMI_GPIO_TIANTONG_DEVICE_ATTR(sp4t_en, TIANTONG_GPIO_SP4T_EN)
++XIAOMI_GPIO_TIANTONG_DEVICE_ATTR(pmic_en, TIANTONG_GPIO_PMIC_EN)
++XIAOMI_GPIO_TIANTONG_DEVICE_ATTR(pmic_irq, TIANTONG_GPIO_PMIC_IRQ)
++
++
++/* The caller holds lock. Track this consumer's enable votes, including SIM aliases. */
++static int tiantong_set_regulator_power(struct tiantong_gpio_data *data, int index, bool enable)
++{
++    struct regulator *reg = data->tt_regulator_array[index];
++    int state_index = index;
++    int ret;
++
++    if (index == TIANTONG_REG_PWR_CTL_TT_VDD_SIM_3P0)
++        state_index = TIANTONG_REG_PWR_CTL_TT_VDD_SIM_1P8;
++    if (data->regulator_enabled[state_index] == enable)
++        return 0;
++
++    if (enable) {
++        ret = regulator_set_voltage(reg, reg_voltage[index].enable_uv, reg_voltage[index].enable_uv);
++        if (ret)
++            return ret;
++        ret = regulator_enable(reg);
++    } else {
++        ret = regulator_disable(reg);
++    }
++    if (ret)
++        return ret;
++
++    data->regulator_enabled[state_index] = enable;
++    if (!enable)
++        return regulator_set_voltage(reg, reg_voltage[index].disable_uv, reg_voltage[index].disable_uv);
++    return 0;
++}
++
++static ssize_t reg_tiantong_set_general(struct device *device,
++            int pwr_ctl_type, const char *buf, size_t count)
++{
++    struct tiantong_gpio_data *data = dev_get_drvdata(device);
++    bool enable;
++    int ret;
++
++    if (sysfs_streq(buf, "1"))
++        enable = true;
++    else if (sysfs_streq(buf, "0"))
++        enable = false;
++    else
++        return -EINVAL;
++
++    mutex_lock(&data->lock);
++    ret = tiantong_set_regulator_power(data, pwr_ctl_type, enable);
++    mutex_unlock(&data->lock);
++    if (ret)
++        return ret;
++    return count;
++}
++
++
++static ssize_t reg_tiantong_read_general(struct device *device, int pwr_ctl_type, char *buf)
++{
++    int value = -1;
++    struct regulator * reg = NULL;
++    struct tiantong_gpio_data *tiantong_data;
++    tiantong_data = dev_get_drvdata(device);
++
++    pr_info("%s enter\n", __func__);
++
++    mutex_lock(&tiantong_data->lock);
++
++    if(pwr_ctl_type >= TIANTONG_REG_PWR_CTL_TT_VDD_SW_1P2 && pwr_ctl_type < TIANTONG_REG_PWR_MAX) {
++        reg = tiantong_data->tt_regulator_array[pwr_ctl_type];
++    } else {
++        dev_info(device, "%s: no valid regulator %d\n", __func__, pwr_ctl_type);
++    }
++
++    if (reg) {
++        value = regulator_get_voltage(reg);
++        if (value < 0) {
++            dev_info(device, "%s: Failed to get  valtage for regulator %d, vol = %d\n", __func__, pwr_ctl_type, value);
++        }
++    }
++    mutex_unlock(&tiantong_data->lock);
++    dev_info(device, "%s, reg_type [%d] get, value [%d]\n", __func__, pwr_ctl_type, value);
++    if (value < 0)
++        return value;
++    return sysfs_emit(buf, "%d\n", value);
++}
++
++
++XIAOMI_TIANTONG_REGULATOR_PWR_DEVICE_ATTR(tt_vdd_sw_1p2, TIANTONG_REG_PWR_CTL_TT_VDD_SW_1P2)
++XIAOMI_TIANTONG_REGULATOR_PWR_DEVICE_ATTR(tt_vdd_1p2, TIANTONG_REG_PWR_CTL_TT_VDD_1P2)
++XIAOMI_TIANTONG_REGULATOR_PWR_DEVICE_ATTR(tt_bbic_3p4, TIANTONG_REG_PWR_CTL_TT_BBIC_3P4)
++XIAOMI_TIANTONG_REGULATOR_PWR_DEVICE_ATTR(tt_vdd_sim_1p8, TIANTONG_REG_PWR_CTL_TT_VDD_SIM_1P8)
++XIAOMI_TIANTONG_REGULATOR_PWR_DEVICE_ATTR(tt_vddio_sw_1p8, TIANTONG_REG_PWR_CTL_TT_VDDIO_SW_1P8)
++XIAOMI_TIANTONG_REGULATOR_PWR_DEVICE_ATTR(tt_avdd_1p8, TIANTONG_REG_PWR_CTL_TT_AVDD_1P8)
++XIAOMI_TIANTONG_REGULATOR_PWR_DEVICE_ATTR(tt_lna_2p8, TIANTONG_REG_PWR_CTL_TT_LNA_2P8)
++XIAOMI_TIANTONG_REGULATOR_PWR_DEVICE_ATTR(tt_vdd_sim_3p0, TIANTONG_REG_PWR_CTL_TT_VDD_SIM_3P0)
++
++
++static struct attribute *attributes[] = {
++    &dev_attr_boot_mode0.attr,
++    &dev_attr_boot_mode1.attr,
++    &dev_attr_ap_sleep_bp.attr,
++    &dev_attr_bp_sleep_ap.attr,
++    &dev_attr_rst.attr,
++    &dev_attr_sim1_en.attr,
++    &dev_attr_sim2_en.attr,
++    &dev_attr_sim1_vdd_qc_en.attr,
++    &dev_attr_sim1_vdd_tt_en.attr,
++    &dev_attr_sim2_vdd_qc_en.attr,
++    &dev_attr_sim2_vdd_tt_en.attr,
++    &dev_attr_pa_boost_en.attr,
++    &dev_attr_tt_1p8_en.attr,
++    &dev_attr_sp4t_en.attr,
++    &dev_attr_pmic_en.attr,
++    &dev_attr_pmic_irq.attr,
++
++    &dev_attr_tt_vdd_sw_1p2.attr,
++    &dev_attr_tt_vdd_1p2.attr,
++    &dev_attr_tt_bbic_3p4.attr,
++    &dev_attr_tt_vdd_sim_1p8.attr,
++    &dev_attr_tt_vddio_sw_1p8.attr,
++    &dev_attr_tt_avdd_1p8.attr,
++    &dev_attr_tt_lna_2p8.attr,
++    &dev_attr_tt_vdd_sim_3p0.attr,
++    NULL
++};
++
++static const struct attribute_group attribute_group = {
++    .attrs = attributes,
++};
++
++
++#define MAX_MSG_LENGTH 20
++static void gpio_debounce_work(struct work_struct *work)
++{
++    struct tiantong_gpio_data *tiantong_data =
++            container_of(work, struct tiantong_gpio_data, debounce_work.work);
++    struct device *dev = tiantong_data->dev;
++    char status_env[MAX_MSG_LENGTH];
++    char *envp[] = { status_env, NULL };
++
++    //only update changed gpio.
++    if ( tiantong_data->data[TIANTONG_GPIO_BP_SLEEP_AP].irq == tiantong_data->current_irq ) {
++        int gpio_status = gpio_get_value_cansleep(tiantong_data->data[TIANTONG_GPIO_BP_SLEEP_AP].gpio_num);
++        if (gpio_status == tiantong_data->data[TIANTONG_GPIO_BP_SLEEP_AP].gpio_status) {
++            snprintf(status_env, MAX_MSG_LENGTH, "STATUS=%d", gpio_status);
++            dev_info(dev, "Update testing mode status: %d\n", gpio_status);
++            kobject_uevent_env(&dev->kobj, KOBJ_CHANGE, envp);
++        }
++    } else if(tiantong_data->data[TIANTONG_GPIO_PMIC_IRQ].irq == tiantong_data->current_irq) {
++        int gpio_status = gpio_get_value_cansleep(tiantong_data->data[TIANTONG_GPIO_PMIC_IRQ].gpio_num);
++        if (gpio_status == tiantong_data->data[TIANTONG_GPIO_PMIC_IRQ].gpio_status) {
++            snprintf(status_env, MAX_MSG_LENGTH, "PMIC_STATUS=%d", gpio_status);
++            dev_info(dev, "Update PMIC_STATUS status: %d\n", gpio_status);
++            kobject_uevent_env(&dev->kobj, KOBJ_CHANGE, envp);
++        }
++    } else {
++        dev_err(dev, "unknow irq %d\n", tiantong_data->current_irq);
++    }
++}
++
++static irqreturn_t gpio_tiantong_threaded_irq_handler(int irq, void *irq_data)
++{
++    struct tiantong_gpio_data *tiantong_data = irq_data;
++    struct device *dev = tiantong_data->dev;
++
++    dev_info(dev, "irq [%d] triggered\n", irq);
++    if ( irq == tiantong_data->data[TIANTONG_GPIO_BP_SLEEP_AP].irq ) {
++        tiantong_data->data[TIANTONG_GPIO_BP_SLEEP_AP].gpio_status =
++            gpio_get_value_cansleep(tiantong_data->data[TIANTONG_GPIO_BP_SLEEP_AP].gpio_num);
++    } else if ( irq == tiantong_data->data[TIANTONG_GPIO_PMIC_IRQ].irq ) {
++        tiantong_data->data[TIANTONG_GPIO_PMIC_IRQ].gpio_status =
++            gpio_get_value_cansleep(tiantong_data->data[TIANTONG_GPIO_PMIC_IRQ].gpio_num);
++    } else {
++        dev_err(dev, "unknow irq [%d]\n", irq);
++    }
++
++    tiantong_data->current_irq = irq;
++
++    mod_delayed_work(system_wq, &tiantong_data->debounce_work, msecs_to_jiffies(tiantong_data->debounce_time));
++
++    return IRQ_HANDLED;
++}
++
++static void gpio_tiantong_free_gpio(void *data)
++{
++    gpio_free((unsigned long)data);
++}
++
++static void gpio_tiantong_cancel_work(void *data)
++{
++    struct tiantong_gpio_data *tiantong_data = data;
++
++    cancel_delayed_work_sync(&tiantong_data->debounce_work);
++}
++
++static void gpio_tiantong_clear_wake_irq(void *data)
++{
++    dev_pm_clear_wake_irq(data);
++}
++
++static void gpio_tiantong_disable_wakeup(void *data)
++{
++    device_init_wakeup(data, false);
++}
++
++static int gpio_tiantong_request_gpio(struct tiantong_gpio_data *tiantong_data, int index)
++{
++    struct device *dev = tiantong_data->dev;
++    const char *name = tiantong_gpio_names[index];
++    int gpio_num, ret;
++
++    gpio_num = of_get_named_gpio(dev->of_node, name, 0);
++    if (gpio_num < 0)
++        return dev_err_probe(dev, gpio_num, "Failed to get %s\n", name);
++
++    ret = gpio_request(gpio_num, name);
++    if (ret)
++        return dev_err_probe(dev, ret, "Failed to request %s\n", name);
++    ret = devm_add_action_or_reset(dev, gpio_tiantong_free_gpio,
++                                  (void *)(unsigned long)gpio_num);
++    if (ret)
++        return ret;
++    tiantong_data->data[index].gpio_num = gpio_num;
++    return 0;
++}
++
++static int gpio_tiantong_request_irq(struct tiantong_gpio_data *tiantong_data, int index,
++                                    unsigned long flags, const char *name)
++{
++    struct device *dev = tiantong_data->dev;
++    struct gpio_data *gpio = &tiantong_data->data[index];
++    int ret;
++
++    ret = gpio_direction_input(gpio->gpio_num);
++    if (ret)
++        return ret;
++    gpio->irq = gpio_to_irq(gpio->gpio_num);
++    if (gpio->irq < 0)
++        return gpio->irq;
++    gpio->gpio_status = gpio_get_value_cansleep(gpio->gpio_num);
++    if (gpio->gpio_status < 0)
++        return gpio->gpio_status;
++    return devm_request_threaded_irq(dev, gpio->irq, NULL, gpio_tiantong_threaded_irq_handler,
++                                     IRQF_ONESHOT | flags, name, tiantong_data);
++}
++
++static int gpio_tiantong_request_regulators(struct platform_device *pdev,
++    struct tiantong_gpio_data * tiantong_data)
++{
++    int ret_val = 0;
++    struct device *dev = &pdev->dev;
++
++    int index = 0;
++    for(index = 0; index < TIANTONG_REG_PWR_MAX; index++) {
++
++        if(index == TIANTONG_REG_PWR_CTL_TT_VDD_SIM_3P0) {
++            dev_info(dev, "sim 3.0 and 1.8 same ldo");
++            tiantong_data->tt_regulator_array[index] = tiantong_data->tt_regulator_array[TIANTONG_REG_PWR_CTL_TT_VDD_SIM_1P8];
++            continue;
++        }
++
++        tiantong_data->tt_regulator_array[index] = devm_regulator_get(dev, tiantong_regulator_name_array[index]);
++        dev_info(dev, "%s: regulator_get index:%d regulator %p\n", __func__, index, tiantong_data->tt_regulator_array[index]);
++        if (IS_ERR(tiantong_data->tt_regulator_array[index])) {
++            dev_info(dev, "%s: Failed to get power regulator %s\n", __func__, tiantong_regulator_name_array[index]);
++            ret_val = PTR_ERR(tiantong_data->tt_regulator_array[index]);
++            return ret_val;
++        }
++    }
++
++    return 0;
++}
++
++
++static int tiantong_msc06a_gpio_fops_open(struct inode *inode, struct file *file)
++{
++    int ret = 0;
++    struct tiantong_gpio_data *tiantong_data = container_of(inode->i_cdev,
++                        struct tiantong_gpio_data,
++                        cdev);
++    struct device *dev = &tiantong_data->chardev;
++    pr_info("Inside %s\n", __func__);
++    mutex_lock(&tiantong_data->lock);
++    if (tiantong_data->removed) {
++        mutex_unlock(&tiantong_data->lock);
++        return -ENODEV;
++    }
++    get_device(dev);
++    file->private_data = tiantong_data;
++    mutex_unlock(&tiantong_data->lock);
++    return ret;
++}
++
++static int tiantong_msc06a_gpio_fops_release(struct inode *inode, struct file *file)
++{
++    struct tiantong_gpio_data *tiantong_data = file->private_data;
++    struct device *dev = &tiantong_data->chardev;
++    pr_info("Inside %s\n", __func__);
++    mutex_lock(&tiantong_data->lock);
++    fasync_helper(-1, file, 0, &tiantong_data->async);
++    mutex_unlock(&tiantong_data->lock);
++    put_device(dev);
++    return 0;
++}
++
++static int tiantong_fasync(int fd, struct file *filp, int mode)
++{
++    struct tiantong_gpio_data *tiantong_data = filp->private_data;
++    //pr_info("tiantong_fasync\n");
++    int ret;
++    mutex_lock(&tiantong_data->lock);
++    ret = tiantong_data->removed ? -ENODEV :
++        fasync_helper(fd, filp, mode, &tiantong_data->async);
++    mutex_unlock(&tiantong_data->lock);
++    pr_info("Inside %s\n", __func__);
++    pr_debug("ret = %d\n", ret);
++    return ret;
++}
++
++static int tiantong_power_on(struct tiantong_gpio_data *data)
++{
++    bool was_enabled[TIANTONG_REG_PWR_MAX];
++    int index, ret, rollback;
++
++    memcpy(was_enabled, data->regulator_enabled, sizeof(was_enabled));
++    for (index = 0; index < TIANTONG_REG_PWR_CTL_TT_VDD_SIM_3P0; index++) {
++        ret = tiantong_set_regulator_power(data, index, true);
++        if (ret)
++            goto undo;
++    }
++    return 0;
++
++undo:
++    /* Preserve votes held before this request and unwind only newly enabled rails. */
++    while (--index >= 0) {
++        if (was_enabled[index])
++            continue;
++        rollback = tiantong_set_regulator_power(data, index, false);
++        if (rollback)
++            dev_warn(data->dev, "Failed to roll back %s: %d\n",
++                     tiantong_regulator_name_array[index], rollback);
++    }
++    return ret;
++}
++
++static int tiantong_power_off(struct tiantong_gpio_data *data)
++{
++    int index, ret, first_error = 0;
++
++    /* The 3.0V SIM entry shares the 1.8V consumer and has no separate vote. */
++    for (index = 0; index < TIANTONG_REG_PWR_CTL_TT_VDD_SIM_3P0; index++) {
++        ret = tiantong_set_regulator_power(data, index, false);
++        if (ret && !first_error)
++            first_error = ret;
++    }
++    return first_error;
++}
++
++static void tiantong_release_regulator_votes(void *context)
++{
++    struct tiantong_gpio_data *data = context;
++    int ret;
++
++    mutex_lock(&data->lock);
++    ret = tiantong_power_off(data);
++    mutex_unlock(&data->lock);
++    if (ret)
++        dev_warn(data->dev, "Failed to release MSC06A regulator votes: %d\n", ret);
++}
++
++static long tiantong_msc06a_gpio_fops_ioctl(struct file *file, unsigned int ioctl_num,
++                unsigned long __user ioctl_param)
++{
++    int ret = 0;
++
++//  void __user *argp = (void __user *)ioctl_param;
++//  int __user *p = argp;
++    //struct tt_chip_ldo_voltage_get_value __user *p_get_voltage = argp;
++//  struct tt_chip_ldo_voltage_set_value  __user *p_set_voltage = argp;
++//  int gpio_num;
++//  int gpio_value = 0;
++//  int tt_voltage_type = 0;
++    //struct tt_chip_ldo_voltage_get_value voltage_get_buf;
++//  struct tt_chip_ldo_voltage_set_value voltage_set_buf;
++
++    struct tiantong_gpio_data *tiantong_data = file->private_data;
++//  struct tt_chip_ldo_state ldo_data;
++
++    pr_info("%s ioctl num %u\n", __func__, ioctl_num);
++    mutex_lock(&tiantong_data->lock);
++    if (tiantong_data->removed) {
++        mutex_unlock(&tiantong_data->lock);
++        return -ENODEV;
++    }
++    switch (ioctl_num) {
++        case TT_POWER_ON:
++            ret = tiantong_power_on(tiantong_data);
++            break;
++        case TT_POWER_OFF:
++            ret = tiantong_power_off(tiantong_data);
++            break;
++        default:
++            pr_err("%s Entered default. Invalid ioctl num %u", __func__, ioctl_num);
++            ret = -EINVAL;
++    }
++    mutex_unlock(&tiantong_data->lock);
++    return ret;
++}
++
++static const struct file_operations tiantong_msc06a_gpio_fops = {
++    .owner = THIS_MODULE,
++    .open = tiantong_msc06a_gpio_fops_open,
++    .release = tiantong_msc06a_gpio_fops_release,
++    .unlocked_ioctl = tiantong_msc06a_gpio_fops_ioctl,
++    .fasync = tiantong_fasync,  // zhh tongzhi
++};
++
++
++static int gpio_tiantong_reg_chrdev(struct tiantong_gpio_data * tiantong_data)
++{
++    int ret = 0;
++
++    tiantong_data->driver_name = "msc06a_chip";
++    ret = alloc_chrdev_region(&tiantong_data->tiantong_major, 0,
++                MINOR_NUMBER_COUNT, tiantong_data->driver_name);
++    if (ret < 0) {
++        pr_err("%s alloc_chr_dev_region failed ret : %d\n",
++            __func__, ret);
++        return ret;
++    }
++    pr_info("%s major number %d", __func__, MAJOR(tiantong_data->tiantong_major));
++
++#if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
++    tiantong_data->tiantong_class = class_create(tiantong_data->driver_name);
++#else
++    tiantong_data->tiantong_class = class_create(THIS_MODULE, tiantong_data->driver_name);
++#endif
++
++    if (IS_ERR(tiantong_data->tiantong_class)) {
++        ret = PTR_ERR(tiantong_data->tiantong_class);
++        pr_err("%s class create failed. ret : %d", __func__, ret);
++        goto err_class;
++    }
++
++    tiantong_data->chardev.class = tiantong_data->tiantong_class;
++    tiantong_data->chardev.devt = tiantong_data->tiantong_major;
++    ret = dev_set_name(&tiantong_data->chardev, "%s", tiantong_data->driver_name);
++    if (ret)
++        goto err_device;
++
++    cdev_init(&tiantong_data->cdev, &tiantong_msc06a_gpio_fops);
++    tiantong_data->cdev.owner = THIS_MODULE;
++    ret = cdev_device_add(&tiantong_data->cdev, &tiantong_data->chardev);
++    if (ret) {
++        pr_err("%s cdev add failed, ret : %d\n", __func__, ret);
++        mutex_lock(&tiantong_data->lock);
++        tiantong_data->removed = true;
++        mutex_unlock(&tiantong_data->lock);
++        goto err_device;
++    }
++    return ret;
++
++err_device:
++    class_destroy(tiantong_data->tiantong_class);
++err_class:
++    unregister_chrdev_region(tiantong_data->tiantong_major, MINOR_NUMBER_COUNT);
++    return ret;
++}
++
++
++static void gpio_tiantong_release(struct device *dev)
++{
++    struct tiantong_gpio_data *tiantong_data =
++        container_of(dev, struct tiantong_gpio_data, chardev);
++
++    kfree(tiantong_data);
++}
++
++static void gpio_tiantong_put_device(void *data)
++{
++    put_device(data);
++}
++
++static int gpio_tiantong_probe(struct platform_device *pdev)
++{
++    int i;
++    int ret = 0;
++    struct device *dev = &pdev->dev;
++    struct device_node *np = dev->of_node;
++    struct tiantong_gpio_data *tiantong_data;
++
++    pr_info("%s enter\n", __func__);
++
++    tiantong_data = kzalloc(sizeof(*tiantong_data), GFP_KERNEL);
++    if (!tiantong_data)
++        return -ENOMEM;
++
++    device_initialize(&tiantong_data->chardev);
++    tiantong_data->chardev.release = gpio_tiantong_release;
++    mutex_init(&tiantong_data->lock);
++    ret = devm_add_action_or_reset(dev, gpio_tiantong_put_device, &tiantong_data->chardev);
++    if (ret)
++        return ret;
++
++    tiantong_data->data = devm_kcalloc(dev, TIANTONG_GPIO_MAX, sizeof(struct gpio_data), GFP_KERNEL);
++    if (!tiantong_data->data)
++        return -ENOMEM;
++
++    tiantong_data->dev = dev;
++    platform_set_drvdata(pdev, tiantong_data);
++
++    if (of_property_read_u32(np, "debounce-time", &tiantong_data->debounce_time))
++        tiantong_data->debounce_time = 5;
++    INIT_DELAYED_WORK(&tiantong_data->debounce_work, gpio_debounce_work);
++    for (i = 0; i < TIANTONG_GPIO_MAX; i++) {
++        ret = gpio_tiantong_request_gpio(tiantong_data, i);
++        if (ret)
++            return ret;
++    }
++
++    /* Unregister IRQs before cancelling work and releasing the GPIOs. */
++    ret = devm_add_action_or_reset(dev, gpio_tiantong_cancel_work, tiantong_data);
++    if (ret)
++        return ret;
++    ret = device_init_wakeup(dev, true);
++    if (ret)
++        return ret;
++    ret = devm_add_action_or_reset(dev, gpio_tiantong_disable_wakeup, dev);
++    if (ret)
++        return ret;
++
++    tiantong_data->data[TIANTONG_GPIO_BP_SLEEP_AP].irq = -1;
++    tiantong_data->data[TIANTONG_GPIO_PMIC_IRQ].irq = -1;
++    ret = gpio_tiantong_request_irq(tiantong_data, TIANTONG_GPIO_BP_SLEEP_AP,
++                                    IRQF_TRIGGER_FALLING, "gpio_tiantong");
++    if (ret)
++        return ret;
++    ret = gpio_tiantong_request_irq(tiantong_data, TIANTONG_GPIO_PMIC_IRQ,
++                                    IRQF_TRIGGER_RISING, "gpio_tiantong_pmic");
++    if (ret)
++        return ret;
++    ret = dev_pm_set_wake_irq(dev, tiantong_data->data[TIANTONG_GPIO_BP_SLEEP_AP].irq);
++    if (ret)
++        return ret;
++    ret = devm_add_action_or_reset(dev, gpio_tiantong_clear_wake_irq, dev);
++    if (ret)
++        return ret;
++
++    ret = gpio_tiantong_request_regulators(pdev, tiantong_data);
++    if (ret)
++        return ret;
++
++    ret = devm_add_action_or_reset(dev, tiantong_release_regulator_votes, tiantong_data);
++    if (ret)
++        return ret;
++
++    ret = sysfs_create_group(&dev->kobj, &attribute_group);
++    if (ret < 0) {
++        dev_err(dev, "Failed to create sysfs node.\n");
++        return ret;
++    }
++
++    ret = gpio_tiantong_reg_chrdev(tiantong_data);
++    if (ret) {
++        pr_err("%s register char dev failed, rc : %d", __func__, ret);
++        sysfs_remove_group(&dev->kobj, &attribute_group);
++        return ret;
++    }
++
++    return ret;
++}
++
++static void gpio_tiantong_remove(struct platform_device *pdev)
++{
++    struct tiantong_gpio_data *tiantong_data = platform_get_drvdata(pdev);
++
++    mutex_lock(&tiantong_data->lock);
++    tiantong_data->removed = true;
++    mutex_unlock(&tiantong_data->lock);
++    sysfs_remove_group(&pdev->dev.kobj, &attribute_group);
++    cdev_device_del(&tiantong_data->cdev, &tiantong_data->chardev);
++    unregister_chrdev_region(tiantong_data->tiantong_major, MINOR_NUMBER_COUNT);
++    class_destroy(tiantong_data->tiantong_class);
++}
++
++static const struct of_device_id gpio_tiantong_msc06a_of_match[] = {
++    { .compatible = "mdm,gpio-tiantong-msc06a", },
++    {},
++};
++
++#ifdef CONFIG_PM
++static int gpio_tiantong_suspend(struct device *dev)
++{
++    int gpio, rc;
++    struct tiantong_gpio_data *tiantong_data;
++
++    tiantong_data = dev_get_drvdata(dev);
++    gpio = tiantong_data->data[TIANTONG_GPIO_AP_SLEEP_BP].gpio_num;
++
++    rc = gpio_direction_output(gpio, 1);
++    dev_info(dev, "tiantong_suspend, %d.\n", rc);
++
++    return 0;
++}
++
++static int gpio_tiantong_resume(struct device *dev)
++{
++    int gpio, rc;
++    struct tiantong_gpio_data *tiantong_data;
++
++    tiantong_data = dev_get_drvdata(dev);
++    gpio = tiantong_data->data[TIANTONG_GPIO_AP_SLEEP_BP].gpio_num;
++
++    rc = gpio_direction_output(gpio, 0);
++    dev_info(dev, "tiantong_resume, %d.\n", rc);
++
++    return 0;
++}
++
++static const struct dev_pm_ops gpio_tiantong_pm_ops = {
++    .suspend = gpio_tiantong_suspend,
++    .resume = gpio_tiantong_resume,
++    .freeze = gpio_tiantong_suspend,
++    .restore = gpio_tiantong_resume,
++};
++#endif
++
++static struct platform_driver gpio_tiantong_msc06a_driver = {
++    .driver = {
++        .name = "gpio-tiantong-msc06a",
++        .owner = THIS_MODULE,
++        .of_match_table = of_match_ptr(gpio_tiantong_msc06a_of_match),
++#ifdef CONFIG_PM
++        .pm = &gpio_tiantong_pm_ops,
++#endif
++    },
++    .probe = gpio_tiantong_probe,
++    .remove = gpio_tiantong_remove,
++};
++
++module_platform_driver(gpio_tiantong_msc06a_driver);
++MODULE_DESCRIPTION("Driver for tiantong GPIO control");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/regulator/onyx_wl2868c_msc06a.c b/drivers/regulator/onyx_wl2868c_msc06a.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/regulator/onyx_wl2868c_msc06a.c
+@@ -0,0 +1,792 @@
++/*
++ * WL2868C ON Semiconductor LDO PMIC Driver.
++ *
++ * Copyright (c) 2020 On XiaoMi.
++ * liuqinhong@xiaomi.com
++ *
++ * This package is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ */
++#include <linux/cdev.h>
++#include <linux/fs.h>
++
++#include <linux/module.h>
++#include <linux/param.h>
++#include <linux/err.h>
++#include <linux/platform_device.h>
++#include <linux/regulator/driver.h>
++#include <linux/regulator/machine.h>
++#include <linux/regulator/of_regulator.h>
++#include <linux/of_device.h>
++#include <linux/i2c.h>
++#include <linux/slab.h>
++#include <linux/regmap.h>
++#include <linux/pinctrl/consumer.h>
++#include <linux/version.h>
++
++
++#define wl2868c_err(message, ...) \
++        pr_err("[%s] : "message, __func__, ##__VA_ARGS__)
++#define wl2868c_info(message, ...) \
++        pr_info("[%s] : "message, __func__, ##__VA_ARGS__)
++#define wl2868c_debug(message, ...) \
++        pr_debug("[%s] : "message, __func__, ##__VA_ARGS__)
++
++#define WL2868C_SLAVE_ADDR      0x5E
++
++#define WL2868C_REG_ENABLE      0x0E
++#define WL2868C_REG_DISCHARGE   0x02
++#define WL2868C_REG_LDO0        0x03
++
++#define LDO_VSET_REG(offset) ((offset) + WL2868C_REG_LDO0)
++
++#define VSET_DVDD_BASE_UV   496000
++#define VSET_DVDD_STEP_UV   8000
++
++#define VSET_AVDD_BASE_UV   1504000
++#define VSET_AVDD_STEP_UV   8000
++
++#define MAX_REG_NAME     20
++#define WL2868C_MAX_LDO  7
++
++#define WL2868C_CLASS_NAME       "satellite_ldo"
++#define WL2868C_MAX_NUMBER       5
++
++#define WL2868C_PINCTRL_ENABLE       "wl2868c_enable"
++#define WL2868C_PINCTRL_DISABLE      "wl2868c_disable"
++
++struct wl2868c_char_dev {
++    dev_t dev_no;
++    struct cdev *pcdev;
++    struct device *pdevice;
++};
++
++static struct class *pwl2868c_class = NULL;
++static struct wl2868c_char_dev wl2868c_dev_list[WL2868C_MAX_NUMBER];
++static DEFINE_MUTEX(wl2868c_devices_lock);
++static unsigned int wl2868c_device_count;
++
++struct wl2868c_regulator{
++    struct device    *dev;
++    struct regmap    *regmap;
++    struct regulator_desc rdesc;
++    struct regulator_dev  *rdev;
++    struct regulator      *parent_supply;
++    struct regulator      *en_supply;
++    struct device_node    *of_node;
++    u16         offset;
++    int         min_dropout_uv;
++    int         iout_ua;
++    int         index;
++};
++
++struct regulator_data {
++    char *name;
++    char *supply_name;
++    int   default_uv;
++    int   min_dropout_uv;
++    int   iout_ua;
++};
++
++static struct regulator_data reg_data[] = {
++    { "wl2868c-msc06a-l1", "none", 1200000, 80000, 800000},
++    { "wl2868c-msc06a-l2", "none", 1200000, 80000, 800000},
++    { "wl2868c-msc06a-l3", "none", 3400000, 80000, 800000},
++    { "wl2868c-msc06a-l4", "none", 1800000, 80000, 800000},
++    { "wl2868c-msc06a-l5", "none", 1800000, 80000, 800000},
++    { "wl2868c-msc06a-l6", "none", 1800000, 80000, 800000},
++    { "wl2868c-msc06a-l7", "none", 2800000, 80000, 800000},
++};
++
++static const struct regmap_config wl2868c_regmap_config = {
++    .reg_bits = 8,
++    .val_bits = 8,
++};
++
++/*common functions*/
++static int wl2868c_read(struct regmap *regmap, u16 reg, u8 *val, int count)
++{
++    int rc;
++
++    rc = regmap_bulk_read(regmap, reg, val, count);
++    if (rc < 0)
++        wl2868c_err("failed to read 0x%04x\n", reg);
++    return rc;
++}
++
++static int wl2868c_write(struct regmap *regmap, u16 reg, u8*val, int count)
++{
++    int rc;
++
++    wl2868c_err("Writing 0x%02x to 0x%02x\n", *val, reg);
++    rc = regmap_bulk_write(regmap, reg, val, count);
++    if (rc < 0)
++        wl2868c_err("failed to write 0x%04x\n", reg);
++
++    return rc;
++}
++
++static int wl2868c_masked_write(struct regmap *regmap, u16 reg, u8 mask, u8 val)
++{
++    int rc;
++    wl2868c_err("Writing 0x%02x to 0x%04x with mask 0x%02x\n", val, reg, mask);
++    rc = regmap_update_bits(regmap, reg, mask, val);
++    if (rc < 0)
++        wl2868c_err("failed to write 0x%02x to 0x%04x with mask 0x%02x\n", val, reg, mask);
++    return rc;
++}
++
++static int wl2868c_regulator_is_enabled(struct regulator_dev *rdev)
++{
++    struct wl2868c_regulator *fan_reg = rdev_get_drvdata(rdev);
++    int rc;
++    u8 reg;
++
++    rc = wl2868c_read(fan_reg->regmap,
++        WL2868C_REG_ENABLE, &reg, 1);
++    if (rc < 0) {
++        wl2868c_err("[%s] failed to read enable reg rc = %d\n", fan_reg->rdesc.name, rc);
++        return rc;
++    }
++    return !!(reg & (1u << fan_reg->offset));
++}
++
++static int wl2868c_regulator_enable(struct regulator_dev *rdev)
++{
++    struct wl2868c_regulator *fan_reg = rdev_get_drvdata(rdev);
++    int rc;
++
++    if (fan_reg->parent_supply) {
++        rc = regulator_enable(fan_reg->parent_supply);
++        if (rc < 0) {
++            wl2868c_err("[%s] failed to enable parent rc=%d\n", fan_reg->rdesc.name, rc);
++            return rc;
++        }
++    }
++
++    rc = wl2868c_masked_write(fan_reg->regmap,
++        WL2868C_REG_ENABLE,
++        1u << fan_reg->offset, 1u << fan_reg->offset);
++    if (rc < 0) {
++        wl2868c_err("[%s] failed to enable regulator rc=%d\n", fan_reg->rdesc.name, rc);
++        goto remove_vote;
++    }
++    wl2868c_err("[%s][%d] regulator enable\n", fan_reg->rdesc.name, fan_reg->index);
++    return 0;
++
++remove_vote:
++    if (fan_reg->parent_supply)
++        rc = regulator_disable(fan_reg->parent_supply);
++    if (rc < 0)
++        wl2868c_err("[%s] failed to disable parent regulator rc=%d\n", fan_reg->rdesc.name, rc);
++    return -ETIME;
++}
++
++static int wl2868c_regulator_disable(struct regulator_dev *rdev)
++{
++    struct wl2868c_regulator *fan_reg = rdev_get_drvdata(rdev);
++    int rc;
++
++    rc = wl2868c_masked_write(fan_reg->regmap,
++        WL2868C_REG_ENABLE,
++        1u << fan_reg->offset, 0);
++
++    if (rc < 0) {
++        wl2868c_err("[%s] failed to disable regulator rc=%d\n", fan_reg->rdesc.name,rc);
++        return rc;
++    }
++
++    /*remove voltage vot from parent regulator */
++    if (fan_reg->parent_supply) {
++        rc = regulator_set_voltage(fan_reg->parent_supply, 0, INT_MAX);
++        if (rc < 0) {
++            wl2868c_err("[%s] failed to remove parent voltage rc=%d\n", fan_reg->rdesc.name,rc);
++            return rc;
++        }
++        rc = regulator_disable(fan_reg->parent_supply);
++        if (rc < 0) {
++            wl2868c_err("[%s] failed to disable parent rc=%d\n", fan_reg->rdesc.name, rc);
++            return rc;
++        }
++    }
++
++    wl2868c_err("[%s][%d] regulator disabled\n", fan_reg->rdesc.name, fan_reg->index);
++    return 0;
++}
++
++static int wl2868c_regulator_get_voltage(struct regulator_dev *rdev)
++{
++    struct wl2868c_regulator *fan_reg = rdev_get_drvdata(rdev);
++    u8  vset = 0;
++    int rc   = 0;
++    int uv   = 0;
++
++    rc = wl2868c_read(fan_reg->regmap, LDO_VSET_REG(fan_reg->offset),
++    &vset, 1);
++    if (rc < 0) {
++        wl2868c_err("[%s] failed to read regulator voltage rc = %d\n", fan_reg->rdesc.name,rc);
++        return rc;
++    }
++
++    if (vset == 0) {
++        uv = reg_data[fan_reg->offset].default_uv;
++    } else {
++        wl2868c_err("[%s][%d] voltage read [%x]\n", fan_reg->rdesc.name, fan_reg->index, vset);
++        if (fan_reg->offset == 0 || fan_reg->offset == 1)
++            uv = VSET_DVDD_BASE_UV + vset * VSET_DVDD_STEP_UV; //DVDD
++        else
++            uv = VSET_AVDD_BASE_UV + vset * VSET_AVDD_STEP_UV; //AVDD
++    }
++    return uv;
++}
++
++static int wl2868c_write_voltage(struct wl2868c_regulator* fan_reg, int min_uv,
++    int max_uv)
++{
++    int rc   = 0;
++    u8  vset = 0;
++
++    if (min_uv > max_uv) {
++        wl2868c_err("[%s] requestd voltage above maximum limit\n", fan_reg->rdesc.name);
++        return -EINVAL;
++    }
++
++    if (fan_reg->offset == 0 || fan_reg->offset == 1)
++        vset = DIV_ROUND_UP(min_uv - VSET_DVDD_BASE_UV, VSET_DVDD_STEP_UV); //DVDD
++    else
++        vset = DIV_ROUND_UP(min_uv - VSET_AVDD_BASE_UV, VSET_AVDD_STEP_UV); //AVDD
++
++    rc = wl2868c_write(fan_reg->regmap, LDO_VSET_REG(fan_reg->offset),
++        &vset, 1);
++    if (rc < 0) {
++        wl2868c_err("[%s] failed to write voltage rc = %d\n", fan_reg->rdesc.name,rc);
++        return rc;
++    }
++
++    wl2868c_err("[%s][%d] VSET=[0x%2x]\n", fan_reg->rdesc.name, fan_reg->index, vset);
++    return 0;
++}
++
++static int wl2868c_regulator_set_voltage(struct regulator_dev *rdev,
++    int min_uv, int max_uv, unsigned int* selector)
++{
++    struct wl2868c_regulator *fan_reg = rdev_get_drvdata(rdev);
++    int rc;
++
++    if (fan_reg->parent_supply) {
++        rc = regulator_set_voltage(fan_reg->parent_supply,
++            fan_reg->min_dropout_uv + min_uv,
++            INT_MAX);
++        if (rc < 0) {
++            wl2868c_err("[%s] failed to request parent supply voltage rc=%d\n", fan_reg->rdesc.name,rc);
++            return rc;
++        }
++    }
++
++    rc = wl2868c_write_voltage(fan_reg, min_uv, max_uv);
++    if (rc < 0) {
++        /* remove parentn's voltage vote */
++        if (fan_reg->parent_supply)
++            regulator_set_voltage(fan_reg->parent_supply, 0, INT_MAX);
++    }
++    wl2868c_err("[%s][%d] voltage set to %d\n", fan_reg->rdesc.name, fan_reg->index, min_uv);
++    return rc;
++}
++
++static struct regulator_ops wl2868c_regulator_ops = {
++    .enable      = wl2868c_regulator_enable,
++    .disable     = wl2868c_regulator_disable,
++    .is_enabled  = wl2868c_regulator_is_enabled,
++    .set_voltage = wl2868c_regulator_set_voltage,
++    .get_voltage = wl2868c_regulator_get_voltage,
++};
++
++static int wl2868c_register_ldo(struct wl2868c_regulator *wl2868c_reg,
++    const char *name)
++{
++    struct regulator_config reg_config = {};
++    struct regulator_init_data *init_data;
++
++    struct device_node *reg_node = wl2868c_reg->of_node;
++    struct device *dev           = wl2868c_reg->dev;
++    int rc, i, init_voltage;
++    char buff[MAX_REG_NAME];
++
++    /* try to find ldo pre-defined in the regulator table */
++    for (i = 0; i< WL2868C_MAX_LDO; i++) {
++        if (!strcmp(reg_data[i].name, name))
++            break;
++    }
++
++    if (i == WL2868C_MAX_LDO) {
++        wl2868c_err("Invalid regulator name %s\n", name);
++        return -EINVAL;
++    }
++
++    rc = of_property_read_u16(reg_node, "offset", &wl2868c_reg->offset);
++    if (rc < 0) {
++        wl2868c_err("%s:failed to get regulator offset rc = %d\n", name, rc);
++        return rc;
++    }
++    if (wl2868c_reg->offset >= WL2868C_MAX_LDO)
++        return -EINVAL;
++
++    //assign default value defined in code.
++    wl2868c_reg->min_dropout_uv = reg_data[i].min_dropout_uv;
++    of_property_read_u32(reg_node, "min-dropout-voltage",
++        &wl2868c_reg->min_dropout_uv);
++
++    wl2868c_reg->iout_ua = reg_data[i].iout_ua;
++    of_property_read_u32(reg_node, "iout_ua",
++        &wl2868c_reg->iout_ua);
++
++    init_voltage = -EINVAL;
++    of_property_read_u32(reg_node, "init-voltage", &init_voltage);
++
++    scnprintf(buff, MAX_REG_NAME, "%s-supply", reg_data[i].supply_name);
++    if (of_find_property(dev->of_node, buff, NULL)) {
++        wl2868c_reg->parent_supply = devm_regulator_get(dev,
++            reg_data[i].supply_name);
++        if (IS_ERR(wl2868c_reg->parent_supply)) {
++            rc = PTR_ERR(wl2868c_reg->parent_supply);
++            if (rc != -EPROBE_DEFER)
++                wl2868c_err("%s: failed to get parent regulator rc = %d\n",
++                    name, rc);
++            return rc;
++        }
++    }
++
++    init_data = of_get_regulator_init_data(dev, reg_node, &wl2868c_reg->rdesc);
++    if (init_data == NULL) {
++        wl2868c_err("%s: failed to get regulator data\n", name);
++        return -ENODATA;
++    }
++
++
++    if (!init_data->constraints.name) {
++        wl2868c_err("%s: regulator name missing\n", name);
++        return -EINVAL;
++    }
++
++    /* configure the initial voltage for the regulator */
++    if (init_voltage > 0) {
++        rc = wl2868c_write_voltage(wl2868c_reg, init_voltage,
++            init_data->constraints.max_uV);
++        if (rc < 0) {
++            wl2868c_err("%s:failed to set initial voltage rc = %d\n", name, rc);
++            return rc;
++        }
++    }
++
++    init_data->constraints.input_uV = init_data->constraints.max_uV;
++    init_data->constraints.valid_ops_mask |= REGULATOR_CHANGE_STATUS
++        | REGULATOR_CHANGE_VOLTAGE;
++
++    reg_config.dev         = dev;
++    reg_config.init_data   = init_data;
++    reg_config.driver_data = wl2868c_reg;
++    reg_config.of_node     = reg_node;
++
++    wl2868c_reg->rdesc.owner      = THIS_MODULE;
++    wl2868c_reg->rdesc.type       = REGULATOR_VOLTAGE;
++    wl2868c_reg->rdesc.ops        = &wl2868c_regulator_ops;
++    wl2868c_reg->rdesc.name       = init_data->constraints.name;
++    wl2868c_reg->rdesc.n_voltages = 1;
++
++    wl2868c_err("try to register ldo %s\n", name);
++    wl2868c_reg->rdev = devm_regulator_register(dev, &wl2868c_reg->rdesc,
++        &reg_config);
++    if (IS_ERR(wl2868c_reg->rdev)) {
++        rc = PTR_ERR(wl2868c_reg->rdev);
++        wl2868c_err("%s: failed to register regulator rc =%d\n",
++        wl2868c_reg->rdesc.name, rc);
++        return rc;
++    }
++
++    wl2868c_err("%s regulator register done\n", name);
++    return 0;
++}
++
++static int wl2868c_parse_regulator(struct regmap *regmap, struct device *dev)
++{
++    int rc           = 0;
++    int index        = 0;
++    const char *name = NULL;
++    struct device_node *child             = NULL;
++    struct wl2868c_regulator *wl2868c_reg = NULL;
++
++    of_property_read_u32(dev->of_node, "index", &index);
++
++    /* parse each regulator */
++    for_each_available_child_of_node(dev->of_node, child) {
++        wl2868c_reg = devm_kzalloc(dev, sizeof(*wl2868c_reg), GFP_KERNEL);
++        if (!wl2868c_reg) {
++            of_node_put(child);
++            return -ENOMEM;
++        }
++
++        wl2868c_reg->regmap  = regmap;
++        wl2868c_reg->of_node = child;
++        wl2868c_reg->dev     = dev;
++        wl2868c_reg->index   = index;
++        wl2868c_reg->parent_supply = NULL;
++
++        rc = of_property_read_string(child, "regulator-name", &name);
++        if (rc)
++            continue;
++
++        rc = wl2868c_register_ldo(wl2868c_reg, name);
++        if (rc <0 ) {
++            wl2868c_err("failed to register regulator %s rc = %d\n", name, rc);
++            of_node_put(child);
++            return rc;
++        }
++    }
++    return 0;
++}
++
++static int wl2868c_open(struct inode *a_inode, struct file *a_file)
++{
++    return 0;
++}
++
++static int wl2868c_release(struct inode *a_inode, struct file *a_file)
++{
++    return 0;
++}
++
++static long wl2868c_ioctl(struct file *a_file, unsigned int a_cmd,
++             unsigned long a_param)
++{
++    return 0;
++}
++
++static const struct file_operations wl2868c_file_operations = {
++    .owner          = THIS_MODULE,
++    .open           = wl2868c_open,
++    .release        = wl2868c_release,
++    .unlocked_ioctl = wl2868c_ioctl,
++};
++
++static ssize_t wl2868c_show_status(struct device *dev,
++    struct device_attribute *attr, char *buf)
++{
++    struct regmap *regmap = (struct regmap *)dev->driver_data;
++    int rc;
++    unsigned int val      = 0xFF;
++    unsigned int len      = 0;
++
++    rc = regmap_read(regmap, 0x00, &val);
++    if (rc < 0) {
++        wl2868c_err("WL2868C failed to get PID\n");
++        len = sprintf(buf, "fail\n");
++    }
++    else {
++        wl2868c_err("WL2868C get Product ID: [%02x]\n", val);
++        len = sprintf(buf, "success\n");
++    }
++
++    return len;
++}
++
++static ssize_t wl2868c_show_info(struct device *dev,
++    struct device_attribute *attr, char *buf)
++{
++    struct regmap *regmap = (struct regmap *)dev->driver_data;
++    int rc;
++    unsigned int val      = 0xFF;
++    unsigned int len      = 0;
++    int i = 0;
++
++    for (i = 0; i <= 0x24; i++) {
++        rc = regmap_read(regmap, i, &val);
++        if (rc < 0) {
++            len += sprintf(buf+len, "read 0x%x ==> fail\n", i);
++        }
++        else {
++            len += sprintf(buf+len, "read 0x%x ==> 0x%x\n",i, val);
++        }
++    }
++
++    return len;
++}
++
++
++static ssize_t wl2868c_show_enable(struct device *dev,
++    struct device_attribute *attr, char *buf)
++{
++    struct regmap *regmap = (struct regmap *)dev->driver_data;
++    int rc;
++    unsigned int val      = 0xFF;
++    unsigned int len      = 0;
++
++    rc = regmap_read(regmap, WL2868C_REG_ENABLE, &val);
++    if (rc < 0) {
++        len = sprintf(buf, "read 0x0E ==> fail\n");
++    }
++    else {
++        len = sprintf(buf, "read 0x0E ==> 0x%x\n", val);
++    }
++
++    return len;
++}
++
++static ssize_t wl2868c_set_enable(struct device *dev,
++    struct device_attribute *attr,
++    const char *buf, size_t len)
++{
++    u8 val = 0;
++    struct regmap *regmap = (struct regmap *)dev->driver_data;
++
++    if (buf[0] == '0' && buf[1] == 'x') {
++        val = (u8)simple_strtoul(buf, NULL, 16);
++    } else {
++        val = (u8)simple_strtoul(buf, NULL, 10);
++    }
++    wl2868c_write(regmap, WL2868C_REG_ENABLE, &val, 1);
++
++    return len;
++}
++
++
++static DEVICE_ATTR(status, S_IWUSR|S_IRUSR, wl2868c_show_status, NULL);
++static DEVICE_ATTR(info, S_IWUSR|S_IRUSR, wl2868c_show_info, NULL);
++static DEVICE_ATTR(enable, S_IWUSR|S_IRUSR, wl2868c_show_enable, wl2868c_set_enable);
++
++
++
++
++static struct attribute *wl2868c_attrs[] = {
++    &dev_attr_status.attr,
++    &dev_attr_info.attr,
++    &dev_attr_enable.attr,
++    NULL,
++};
++ATTRIBUTE_GROUPS(wl2868c);
++
++static void wl2868c_driver_unregister(void *data)
++{
++    struct wl2868c_char_dev *entry = data;
++
++    mutex_lock(&wl2868c_devices_lock);
++    device_destroy(pwl2868c_class, entry->dev_no);
++    cdev_del(entry->pcdev);
++    unregister_chrdev_region(entry->dev_no, 1);
++    memset(entry, 0, sizeof(*entry));
++    if (--wl2868c_device_count == 0) {
++        class_destroy(pwl2868c_class);
++        pwl2868c_class = NULL;
++    }
++    mutex_unlock(&wl2868c_devices_lock);
++}
++
++static int wl2868c_driver_register(struct device *dev, int index, struct regmap *regmap)
++{
++    struct wl2868c_char_dev *entry;
++    int ret;
++
++    if (index < 0 || index >= WL2868C_MAX_NUMBER)
++        return -EINVAL;
++    mutex_lock(&wl2868c_devices_lock);
++    entry = &wl2868c_dev_list[index];
++    if (entry->pdevice) {
++        ret = -EBUSY;
++        goto unlock;
++    }
++    if (!pwl2868c_class) {
++        pwl2868c_class = class_create(WL2868C_CLASS_NAME);
++        if (IS_ERR(pwl2868c_class)) {
++            ret = PTR_ERR(pwl2868c_class);
++            pwl2868c_class = NULL;
++            goto unlock;
++        }
++    }
++    ret = alloc_chrdev_region(&entry->dev_no, 0, 1, "wl2868c_ldo");
++    if (ret)
++        goto class_cleanup;
++    entry->pcdev = cdev_alloc();
++    if (!entry->pcdev) {
++        ret = -ENOMEM;
++        goto region_cleanup;
++    }
++    entry->pcdev->ops = &wl2868c_file_operations;
++    entry->pcdev->owner = THIS_MODULE;
++    ret = cdev_add(entry->pcdev, entry->dev_no, 1);
++    if (ret) {
++        kobject_put(&entry->pcdev->kobj);
++        goto region_cleanup;
++    }
++    entry->pdevice = device_create_with_groups(pwl2868c_class, NULL,
++        entry->dev_no, regmap, wl2868c_groups, "%s", "wl2868c_ldo");
++    if (IS_ERR(entry->pdevice)) {
++        ret = PTR_ERR(entry->pdevice);
++        cdev_del(entry->pcdev);
++        goto region_cleanup;
++    }
++    wl2868c_device_count++;
++    mutex_unlock(&wl2868c_devices_lock);
++    return devm_add_action_or_reset(dev, wl2868c_driver_unregister, entry);
++
++region_cleanup:
++    unregister_chrdev_region(entry->dev_no, 1);
++    memset(entry, 0, sizeof(*entry));
++class_cleanup:
++    if (!wl2868c_device_count) {
++        class_destroy(pwl2868c_class);
++        pwl2868c_class = NULL;
++    }
++unlock:
++    mutex_unlock(&wl2868c_devices_lock);
++    return ret;
++}
++
++struct wl2868c_probe_state {
++    struct i2c_client *client;
++    struct pinctrl *pinctrl;
++    struct pinctrl_state *disabled;
++    unsigned short original_address;
++};
++
++static void wl2868c_restore_probe_state(void *data)
++{
++    struct wl2868c_probe_state *state = data;
++    int ret;
++
++    ret = pinctrl_select_state(state->pinctrl, state->disabled);
++    if (ret)
++        dev_warn(&state->client->dev, "Failed to disable WL2868C: %d\n", ret);
++    state->client->addr = state->original_address;
++}
++
++#if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
++static int wl2868c_regulator_probe(struct i2c_client *client)
++#else
++static int wl2868c_regulator_probe(struct i2c_client *client,
++    const struct i2c_device_id *id)
++#endif
++{
++    int rc                = 0;
++    unsigned int val      = 0xFF;
++    struct regmap *regmap = NULL;
++    u32 index;
++    int retryCount = 0;
++    struct wl2868c_probe_state *state;
++
++    struct pinctrl *pinctrl = NULL;
++    struct pinctrl_state *gpio_state_enable = NULL;
++    struct pinctrl_state *gpio_state_disable = NULL;
++
++    wl2868c_info("enter");
++
++    rc = of_property_read_u32(client->dev.of_node, "index", &index);
++    if (rc)
++        return rc;
++    if (index >= WL2868C_MAX_NUMBER)
++        return -EINVAL;
++
++    pinctrl = devm_pinctrl_get(&client->dev);
++    if (IS_ERR(pinctrl)) {
++        wl2868c_err("failed to get pinctrl");
++        return PTR_ERR(pinctrl);
++    }
++
++    gpio_state_enable =  pinctrl_lookup_state(pinctrl, WL2868C_PINCTRL_ENABLE);
++    if (IS_ERR_OR_NULL(gpio_state_enable)) {
++        pr_err("wl2868c_pmic: failed to get wl2868c enabled pinctrl\n");
++        return -EINVAL;
++    }
++    gpio_state_disable = pinctrl_lookup_state(pinctrl, WL2868C_PINCTRL_DISABLE);
++    if (IS_ERR_OR_NULL(gpio_state_disable)) {
++        pr_err("wl2868c_pmic: failed to get wl2868c disabled pinctrl\n");
++        return -EINVAL;
++    }
++
++    rc = pinctrl_select_state(pinctrl, gpio_state_disable);
++    if (rc)
++        return rc;
++
++    state = devm_kzalloc(&client->dev, sizeof(*state), GFP_KERNEL);
++    if (!state)
++        return -ENOMEM;
++    state->client = client;
++    state->pinctrl = pinctrl;
++    state->disabled = gpio_state_disable;
++    state->original_address = client->addr;
++    rc = devm_add_action_or_reset(&client->dev, wl2868c_restore_probe_state, state);
++    if (rc)
++        return rc;
++
++    msleep(25);
++
++    rc = pinctrl_select_state(pinctrl, gpio_state_enable);
++    if (rc)
++        return rc;
++
++    msleep(25);
++
++    client->addr =  (WL2868C_SLAVE_ADDR >> 1);
++
++    regmap = devm_regmap_init_i2c(client, &wl2868c_regmap_config);
++    if (IS_ERR(regmap)) {
++        wl2868c_err("WL2868C failed to allocate regmap\n");
++        return PTR_ERR(regmap);
++    }
++
++    rc = regmap_read(regmap, 0x00, &val);
++    while (rc < 0) {
++        if (retryCount == 3)
++        {
++            return rc;
++        }
++        wl2868c_err("WL2868C failed to get PID at %d time\n", retryCount++);
++        rc = regmap_read(regmap, 0x00, &val);
++        msleep(1);
++    }
++
++    wl2868c_err("WL2868C get Product ID: [%02x]\n", val);
++
++
++    rc = wl2868c_parse_regulator(regmap, &client->dev);
++    if (rc < 0) {
++        wl2868c_err("WL2868C failed to parse device tree rc=%d\n", rc);
++        return rc;
++    }
++
++    /* Keep the stock idle pin state after initializing the regulators. */
++    rc = pinctrl_select_state(pinctrl, gpio_state_disable);
++    if (rc)
++        return rc;
++
++    return wl2868c_driver_register(&client->dev, index, regmap);
++}
++
++static const struct of_device_id wl2868c_dt_ids[] = {
++    {
++        .compatible = "willsemi,wl2868c-msc06a",
++    },
++    { }
++};
++MODULE_DEVICE_TABLE(of, wl2868c_dt_ids);
++
++static const struct i2c_device_id wl2868c_id[] = {
++    {
++        .name = "wl2868c-msc06a-i2c",
++        .driver_data = 0,
++    },
++    { },
++};
++MODULE_DEVICE_TABLE(i2c, wl2868c_id);
++
++static struct i2c_driver wl2868c_regulator_driver = {
++    .driver = {
++        .name = "wl2868c-msc06a-regulator",
++        .of_match_table = of_match_ptr(wl2868c_dt_ids),
++    },
++    .probe = wl2868c_regulator_probe,
++    .id_table = wl2868c_id,
++};
++module_i2c_driver(wl2868c_regulator_driver);
++
++MODULE_LICENSE("GPL v2");
