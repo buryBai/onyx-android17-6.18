@@ -31,6 +31,32 @@ jobs:
           persist-credentials: false
       - name: Prepare hosted Linux runner
         run: bash onyx-upstream-ci/ci/bootstrap_runner.sh
+      - name: Release disposable Kleaf cache before final source verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux ]]
+          python3 - <<'PY'
+          from pathlib import Path
+          driver = Path("onyx-upstream-source/port/rom/build.py")
+          code = driver.read_text()
+          marker = "        for command in commands[2:]:"
+          if code.count(marker) != 1 or "str(workspace_root / 'kleaf-cache')" not in code:
+              raise SystemExit("Unexpected pinned ROM driver")
+          cleanup = """
+                  cache = workspace_root / 'kleaf-cache'
+                  expected = Path(os.environ['RUNNER_TEMP']).resolve() / 'onyx-hyperos-work'
+                  if workspace_root != expected or cache.is_symlink() or not cache.is_dir():
+                      raise RuntimeError('Unexpected CI cache path')
+                  free = shutil.disk_usage(workspace_root).free
+                  shutil.rmtree(cache)
+                  available = shutil.disk_usage(workspace_root).free
+                  print(f'Kleaf cache released {available-free} bytes, {available} free', flush=True)
+          """
+          updated = code.replace(marker, cleanup + marker)
+          compile(updated, str(driver), "exec")
+          driver.write_text(updated)
+          PY
       - name: Build Balanced kernel and verify MSC06A, Millet legacy freezer, dynamic readahead, FS19xx, Binder monitor, CPQ, CS35L43, TLS and Millet
         shell: bash
         env:
