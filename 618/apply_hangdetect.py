@@ -9,7 +9,7 @@ from apply_fs19xx import digest, json_bytes, provider_name, read_symvers
 
 PATCH = Path(__file__).with_name('onyx-618-xmiport36-hangdetect.patch')
 REPLAY = 'patches/9003-xmiport36-hangdetect.patch'
-PATCH_SHA256 = 'ead371da54ff2c0a7fbe2e4a69b29421af3da9abc29a7705c26cb2802b12e97d'
+PATCH_SHA256 = '6047d6139766c0f6354dd0fb27712b92128ea0bdf5687f58405997d044321f4e'
 BASE_MANIFEST = 'f7db1ef03a6f509bde184a914aabaa88b426d082e872a8248e3ce76405845908'
 BASE_FILES = {
     'Kconfig': '4988cc9a0e5932e69807b2e7e4dfc64ec7f738012e15e3780e7b2afc21f7ff23',
