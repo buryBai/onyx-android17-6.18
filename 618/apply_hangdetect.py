@@ -206,4 +206,3 @@ def verify_hangdetect(source, output, *, artifact=None):
             raise ValueError(f'Minidump placement differs for {partition}')
     print(f'Verified hangdetect.ko, {len(imports)} versioned imports, minidump ABI and partition placement, SHA-256 {sha}')
     return len(imports)
-
