@@ -1,0 +1,39 @@
+diff --git a/kernel/cgroup/legacy_freezer.c b/kernel/cgroup/legacy_freezer.c
+--- a/kernel/cgroup/legacy_freezer.c
++++ b/kernel/cgroup/legacy_freezer.c
+@@ -14,6 +14,8 @@
+  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+  */
+ 
++#include <linux/capability.h>
++#include <linux/cred.h>
+ #include <linux/export.h>
+ #include <linux/slab.h>
+ #include <linux/cgroup.h>
+@@ -470,11 +472,26 @@
+ 	{ }	/* terminate */
+ };
+ 
++/* Onyx: the stock Millet policy applies only to the legacy freezer. */
++static int onyx_millet_can_attach(struct cgroup_taskset *tset)
++{
++	struct cgroup_subsys_state *css;
++	struct task_struct *task;
++
++	cgroup_taskset_for_each(task, css, tset) {
++		if (task != current && !uid_eq(current_euid(), KUIDT_INIT(1000)) &&
++		    !capable(CAP_SYS_ADMIN))
++			return -EPERM;
++	}
++	return 0;
++}
++
+ struct cgroup_subsys freezer_cgrp_subsys = {
+ 	.css_alloc	= freezer_css_alloc,
+ 	.css_online	= freezer_css_online,
+ 	.css_offline	= freezer_css_offline,
+ 	.css_free	= freezer_css_free,
++	.can_attach	= onyx_millet_can_attach,
+ 	.attach		= freezer_attach,
+ 	.fork		= freezer_fork,
+ 	.legacy_cftypes	= files,
