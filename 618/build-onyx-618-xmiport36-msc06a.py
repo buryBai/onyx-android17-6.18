@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -57,6 +58,29 @@ def verify(output, raw):
     print('Verified built-in Onyx legacy freezer attach policy.')
 
 
+def stage_ci_cache_cleanup(source):
+    if os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted' or os.environ.get('RUNNER_OS') != 'Linux':
+        return
+    driver = source / 'port/rom/build.py'
+    code = driver.read_text()
+    marker = "        for command in commands[2:]:"
+    if code.count(marker) != 1 or "str(workspace_root / 'kleaf-cache')" not in code:
+        raise ValueError('Unexpected pinned ROM driver')
+    cleanup = """
+        cache = workspace_root / 'kleaf-cache'
+        expected = Path(os.environ['RUNNER_TEMP']).resolve() / 'onyx-hyperos-work'
+        if workspace_root != expected or cache.is_symlink() or not cache.is_dir():
+            raise RuntimeError('Unexpected CI cache path')
+        free = shutil.disk_usage(workspace_root).free
+        shutil.rmtree(cache)
+        available = shutil.disk_usage(workspace_root).free
+        print(f'Kleaf cache released {available-free} bytes, {available} free', flush=True)
+"""
+    updated = code.replace(marker, cleanup + marker)
+    compile(updated, str(driver), 'exec')
+    driver.write_text(updated)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('source', type=Path)
@@ -70,6 +94,7 @@ def main():
     subprocess.run([sys.executable, str(BASE), str(source)], check=True)
     stage(source)
     apply_msc06a(source, '6b85da9febaabb17d54b8767a0029086729af10532b8f29d426f1a6a75c87717')
+    stage_ci_cache_cleanup(source)
     subprocess.run([sys.executable, str(source / 'port/rom/build.py'), '--source', str(source),
                     '--workspace', str(args.workspace.resolve()), '--output', str(output),
                     '--variant', 'balanced', '--jobs', str(args.jobs),
