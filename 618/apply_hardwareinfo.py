@@ -184,6 +184,24 @@ def verify_hardwareinfo(source, output, *, artifact=None):
     if admission['status'] != 'PASS' or admission['vendor_module_sha256'].get('hardwareinfo.ko') != sha:
         raise ValueError('Hardwareinfo lacks the build-time core import admission check')
 
+    load_path = output / 'vendor_dlkm.modules.load'
+    if load_path.is_symlink() or not load_path.is_file():
+        raise ValueError('Hardwareinfo vendor_dlkm load list is missing or unsafe')
+    load_bytes = load_path.read_bytes()
+    if digest(load_bytes) != receipt['sha256'].get(load_path.name):
+        raise ValueError('Hardwareinfo vendor_dlkm load list differs from the build receipt')
+    load_entries = load_bytes.decode().splitlines()
+    if load_entries.count('hardwareinfo.ko') > 1 or load_entries.count('minidump.ko') != 1:
+        raise ValueError('Hardwareinfo or minidump load entry is duplicated or missing')
+    if 'hardwareinfo.ko' not in load_entries:
+        minidump_index = load_entries.index('minidump.ko')
+        load_entries.insert(minidump_index + 1, 'hardwareinfo.ko')
+        load_path.write_text(''.join(name + '\\n' for name in load_entries))
+        receipt['sha256'][load_path.name] = digest(load_path.read_bytes())
+        (output / 'onyx-source-build.json').write_bytes(json_bytes(receipt))
+    if load_entries.index('minidump.ko') >= load_entries.index('hardwareinfo.ko'):
+        raise ValueError('Hardwareinfo must load after its minidump provider')
+
     for partition in ('vendor_ramdisk', 'vendor_dlkm', 'system_dlkm'):
         listing = (output / (partition + '.modules')).read_text().splitlines()
         expected = partition in ('vendor_ramdisk', 'vendor_dlkm')
