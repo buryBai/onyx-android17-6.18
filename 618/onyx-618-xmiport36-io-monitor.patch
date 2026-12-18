@@ -1,0 +1,1991 @@
+diff --git a/drivers/xiaomi/io_monitor/monitor.c b/drivers/xiaomi/io_monitor/monitor.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/xiaomi/io_monitor/monitor.c
+@@ -0,0 +1,881 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Onyx 6.18 adaptation of the reconstructed Xiaomi dash monitor. */
++#include <linux/blk-mq.h>
++#include <linux/cred.h>
++#include <linux/delay.h>
++#include <linux/module.h>
++#include <linux/sched/signal.h>
++#include <linux/slab.h>
++#include <linux/timekeeping.h>
++#include <linux/tracepoint.h>
++#include <scsi/scsi_cmnd.h>
++#include <ufs/ufshcd.h>
++#include "io_monitor.h"
++#include "f2fs_probes.h"
++
++bool io_monitor_enabled, io_monitor_debug_enabled, io_monitor_injection_enabled;
++bool iologbuf_trigger;
++bool proc_show_enabled = true;
++bool block_monitor_enabled = true, f2fs_monitor_enabled = true;
++bool ufs_monitor_enabled = true, iostat_enabled = true;
++module_param(proc_show_enabled, bool, 0644);
++module_param(block_monitor_enabled, bool, 0644);
++module_param(f2fs_monitor_enabled, bool, 0644);
++module_param(ufs_monitor_enabled, bool, 0644);
++module_param(iostat_enabled, bool, 0644);
++MODULE_PARM_DESC(proc_show_enabled, "Debug proc");
++MODULE_PARM_DESC(block_monitor_enabled, "block monitor enable");
++MODULE_PARM_DESC(f2fs_monitor_enabled, "f2fs monitor enable");
++MODULE_PARM_DESC(ufs_monitor_enabled, "ufs monitor enable");
++MODULE_PARM_DESC(iostat_enabled, "iostat monitor enable");
++
++int block_time_threshold = 5, f2fs_time_threshold[3] = { 2000, 30000, 4000 };
++int ufs_time_threshold = 10;
++int blk_injection[4], f2fs_injection[3], ufs_injection;
++unsigned int f2fs_filemap_read_notify, f2fs_filemap_map_pages_notify;
++struct io_cycle sample_cycle_config[2] = {
++	{ 0, "second_10", 10000000000ULL },
++	{ 1, "day", 86400000000000ULL },
++};
++struct io_fsync f2fs_fsync_info, f2fs_cp_info;
++struct io_gc f2fs_gc_info;
++struct io_filemap_ctrl f2fs_read_info;
++struct io_block block_info;
++struct io_ufs ufs_info;
++struct io_ring_info __io_monitor_info_ctrl;
++struct io_ring_log __io_monitor_log_ctrl;
++struct io_iostat iostat_info;
++struct fasync_struct *io_monitor_async;
++static DEFINE_SPINLOCK(io_monitor_info_spinlock);
++static DEFINE_SPINLOCK(io_monitor_log_spinlock);
++static u64 gc_window[2][2], ufs_window[2][2];
++/* Events may overlap on different tasks or superblocks. Keep only opaque
++ * identities under the corresponding statistics lock. Never dereference a
++ * saved object. A full set drops the oldest sample, never another task's end.
++ */
++struct pending_op {
++	const void *object;
++	pid_t pid;
++	unsigned int type;
++	u64 start;
++};
++
++struct pending_set {
++	struct pending_op slots[128][4];
++};
++
++static struct pending_set sync_ops, cp_ops, gc_ops;
++
++static void op_begin(struct pending_set *set, const void *object, pid_t pid,
++		     unsigned int type, u64 now)
++{
++	struct pending_op *row = set->slots[pid & 127], *slot = row;
++	unsigned int i;
++
++	for (i = 0; i < 4; i++) {
++		if (row[i].object == object && row[i].pid == pid) {
++			slot = &row[i];
++			break;
++		}
++		if (row[i].start < slot->start)
++			slot = &row[i];
++	}
++	*slot = (struct pending_op){ object, pid, type, now };
++}
++
++static u64 op_end(struct pending_set *set, const void *object, pid_t pid,
++		  unsigned int *type)
++{
++	struct pending_op *row = set->slots[pid & 127];
++	unsigned int i;
++
++	for (i = 0; i < 4; i++) {
++		if (row[i].object == object && row[i].pid == pid) {
++			u64 start = row[i].start;
++
++			if (type)
++				*type = row[i].type;
++			row[i] = (struct pending_op){ };
++			return start;
++		}
++	}
++	return 0;
++}
++
++void get_common_info(struct io_common *c)
++{
++	struct task_struct *parent;
++	c->timestamp = ktime_get_ns();
++	c->utc_seconds = ktime_get_real_seconds();
++	get_task_comm(c->comm, current);
++	c->uid = __kuid_val(current_uid());
++	c->tgid = current->tgid;
++	c->pid = current->pid;
++	rcu_read_lock();
++	if (current->thread_pid) {
++		parent = rcu_dereference(current->real_parent);
++		c->ppid = parent->pid;
++		get_task_comm(c->pcomm, parent);
++	}
++	rcu_read_unlock();
++	c->task_state = task_state_to_char(current);
++	if (current->group_leader)
++		get_task_comm(c->group_leader, current->group_leader);
++}
++
++/* Diagnostic delay is administrator-only, one-shot and bounded to 1 ms. */
++void io_monitor_injection(int *delay)
++{
++	int ms;
++	if (!smp_load_acquire(&io_monitor_enabled) || !READ_ONCE(io_monitor_injection_enabled) || !READ_ONCE(*delay))
++		return;
++	if (!xchg(&io_monitor_injection_enabled, false))
++		return;
++	ms = xchg(delay, 0);
++	if (ms != 1)
++		return;
++	udelay(1000);
++	IO_LOG("io_monitor_injection", 0x34, "mdelay %d\n", ms);
++}
++
++int iologbuf_mm_init(void)
++{
++	__io_monitor_info_ctrl.buf = kvcalloc(IO_INFO_MAX, sizeof(*__io_monitor_info_ctrl.buf), GFP_KERNEL);
++	if (!__io_monitor_info_ctrl.buf) {
++		IO_LOG("iologbuf_mm_init", 0x291, "kvzalloc io_monitor_info_ctrl buf failed!\n");
++		return -ENOMEM;
++	}
++	__io_monitor_log_ctrl.buf = kvcalloc(IO_LOG_MAX, sizeof(*__io_monitor_log_ctrl.buf), GFP_KERNEL);
++	if (!__io_monitor_log_ctrl.buf) {
++		IO_LOG("iologbuf_mm_init", 0x298, "kvzalloc io_monitor_log_ctrl buf failed!\n");
++		kvfree(__io_monitor_info_ctrl.buf);
++		__io_monitor_info_ctrl.buf = NULL;
++		return -ENOMEM;
++	}
++	return 0;
++}
++
++void iologbuf_mm_exit(void)
++{
++	kvfree(__io_monitor_info_ctrl.buf);
++	kvfree(__io_monitor_log_ctrl.buf);
++	memset(&__io_monitor_info_ctrl, 0, sizeof(__io_monitor_info_ctrl));
++	memset(&__io_monitor_log_ctrl, 0, sizeof(__io_monitor_log_ctrl));
++}
++
++int f2fs_monitor_mm_init(void)
++{
++	f2fs_read_info.info = kvcalloc(IO_PID_MAX, sizeof(*f2fs_read_info.info), GFP_KERNEL);
++	if (!f2fs_read_info.info) {
++		IO_LOG("f2fs_monitor_mm_init", 0x2e3, "f2fs read buf kvzalloc failed!\n");
++		return -ENOMEM;
++	}
++	f2fs_filemap_read_notify = 0;
++	f2fs_filemap_map_pages_notify = 0;
++	return 0;
++}
++
++void f2fs_monitor_mm_exit(void)
++{
++	kvfree(f2fs_read_info.info);
++	f2fs_read_info.info = NULL;
++}
++
++void f2fs_monitor_reset(void)
++{
++	memset(gc_window, 0, sizeof(gc_window));
++	memset(&sync_ops, 0, sizeof(sync_ops));
++	memset(&cp_ops, 0, sizeof(cp_ops));
++	memset(&gc_ops, 0, sizeof(gc_ops));
++	if (f2fs_read_info.info)
++		memset(f2fs_read_info.info, 0, sizeof(*f2fs_read_info.info) * IO_PID_MAX);
++	f2fs_filemap_read_notify = 0;
++	f2fs_filemap_map_pages_notify = 0;
++	spin_lock_init(&f2fs_read_info.lock);
++	memset(&f2fs_fsync_info, 0, sizeof(f2fs_fsync_info));
++	memset(&f2fs_gc_info, 0, sizeof(f2fs_gc_info));
++	memset(&f2fs_cp_info, 0, sizeof(f2fs_cp_info));
++	spin_lock_init(&f2fs_cp_info.lock);
++	spin_lock_init(&f2fs_gc_info.lock);
++	spin_lock_init(&f2fs_fsync_info.lock);
++}
++
++void block_monitor_reset(void)
++{
++	memset(&block_info, 0, sizeof(block_info));
++	spin_lock_init(&block_info.lock);
++	__io_monitor_info_ctrl.index = 0;
++	__io_monitor_info_ctrl.count = 0;
++	__io_monitor_log_ctrl.index = 0;
++	__io_monitor_log_ctrl.count = 0;
++}
++
++void ufs_monitor_reset(void)
++{
++	memset(ufs_window, 0, sizeof(ufs_window));
++	memset(&ufs_info, 0, sizeof(ufs_info));
++	spin_lock_init(&ufs_info.lock);
++}
++
++/* Match and publish a request stage while holding the ring lock. */
++static void io_monitor_global_info(struct xiaomi_io_monitor_event *result, unsigned int action, u64 sector,
++		unsigned int bytes, unsigned int parent, u64 now, unsigned int rw,
++		const void *previous, const void *identity)
++{
++	struct xiaomi_io_monitor_event *old = NULL, *event;
++	unsigned int index;
++	unsigned int left;
++	unsigned int same = 64, i;
++	u64 delay = 0;
++	unsigned long flags;
++	static const char * const action_name[] = { "0", "bio_queue", "getrq", "rq_insert", "rq_issue", "rq_complete" };
++	spin_lock_irqsave(&io_monitor_info_spinlock, flags);
++	index = __io_monitor_info_ctrl.index;
++	left = min(__io_monitor_info_ctrl.count, 5000U);
++	if (sector == (u64)-1)
++		sector = 0;
++	if (parent && previous) {
++		if (action <= parent)
++			IO_LOG("io_monitor_info_find_index", 0x21d, "[IO_MONITOR] %s\n", "action > parent");
++		while (left && same && __io_monitor_info_ctrl.count) {
++			index = (index ? index : __io_monitor_info_ctrl.count) - 1;
++			event = &__io_monitor_info_ctrl.buf[index];
++			if (index != __io_monitor_info_ctrl.index && now >= event->begin[parent] &&
++			    event->action == parent && event->identity == previous &&
++			    event->sector == sector &&
++			    event->nr_bytes == bytes && event->rw == rw) {
++				old = event;
++				delay = now - old->begin[parent];
++				break;
++			}
++			same -= event->action == parent;
++			left--;
++		}
++		if (READ_ONCE(io_monitor_debug_enabled))
++			IO_LOG("io_monitor_global_info", 0x25a,
++				"action: %s parent: %s nr_bytes: %d sector: %lu index: %d delay: %llu\n",
++				action_name[action], action_name[parent], bytes, (unsigned long)sector,
++				old ? index : (unsigned int)-1, delay);
++	}
++	event = &__io_monitor_info_ctrl.buf[__io_monitor_info_ctrl.index];
++	if (++__io_monitor_info_ctrl.index >= IO_INFO_MAX)
++		__io_monitor_info_ctrl.index = 0;
++	if (__io_monitor_info_ctrl.count < IO_INFO_MAX)
++		__io_monitor_info_ctrl.count++;
++	memset(event, 0, sizeof(*event));
++	if (action == 5 && parent == 4 && old)
++		event->common = old->common;
++	else if (action == 4)
++		get_common_info(&event->common);
++	event->action = action;
++	event->rw = rw;
++	event->nr_bytes = bytes;
++	event->sector = sector;
++	event->identity = identity;
++	if (parent && old) {
++		for (i = parent; i > 0; i--) {
++			event->begin[i] = old->begin[i];
++			event->delay[i] = old->delay[i];
++		}
++	}
++	event->begin[action] = now;
++	event->delay[action] = delay;
++	if (parent && old)
++		memset(old, 0, sizeof(*old));
++	if (READ_ONCE(io_monitor_debug_enabled))
++		IO_LOG("io_monitor_global_info", 0x284,
++			"action: %s nr_bytes: %d sector: %lu begin_time:[%llu %llu %llu %llu %llu] delay:[%llu %llu %llu %llu %llu]\n",
++			action_name[action], bytes, (unsigned long)sector, event->begin[1], event->begin[2],
++			event->begin[3], event->begin[4], event->begin[5], event->delay[1],
++			event->delay[2], event->delay[3], event->delay[4], event->delay[5]);
++	if (result)
++		*result = *event;
++	spin_unlock_irqrestore(&io_monitor_info_spinlock, flags);
++}
++
++/* The caller holds the corresponding statistics lock. */
++void io_monitor_global_log(void *info, int type)
++{
++	struct io_log *log;
++	struct io_fsync *elapsed = info;
++	struct io_gc *gc = info;
++	struct io_filemap *filemap = info;
++	struct io_block *block = info;
++	struct io_ufs *ufs = info;
++	unsigned int i, kind;
++	unsigned long flags;
++	spin_lock_irqsave(&io_monitor_log_spinlock, flags);
++	log = &__io_monitor_log_ctrl.buf[__io_monitor_log_ctrl.index];
++	memset(log, 0, sizeof(*log));
++	log->type = type;
++	if (++__io_monitor_log_ctrl.index >= IO_LOG_MAX)
++		__io_monitor_log_ctrl.index = 0;
++	if (__io_monitor_log_ctrl.count < IO_LOG_MAX)
++		__io_monitor_log_ctrl.count++;
++
++	switch (type) {
++	case 0:
++	case 2:
++		get_common_info(&log->data.elapsed.common);
++		log->data.elapsed.last = elapsed->cycle[1].last;
++		memcpy(log->data.elapsed.cycle, elapsed->cycle, sizeof(elapsed->cycle));
++		break;
++	case 1:
++		get_common_info(&log->data.gc.common);
++		log->data.gc.last = gc->cycle[1][gc->type].last;
++		for (i = 0; i < 2; i++)
++			log->data.gc.cycle[i] = gc->cycle[i][gc->type];
++		break;
++	case 3:
++	case 4:
++		kind = type != 3;
++		log->data.filemap.task_type = filemap->task_type;
++		log->data.filemap.common = filemap->common;
++		for (i = 0; i < 2; i++)
++			log->data.filemap.cycle[i] = filemap->stats[filemap->task_type][kind][i];
++		log->data.filemap.last = log->data.filemap.cycle[1].last;
++		break;
++	case 5:
++		log->data.block.common = block->common;
++		log->data.block.rw = block->rw;
++		log->data.block.range = block->range;
++		for (i = 0; i < 2; i++)
++			log->data.block.cycle[i] = block->bucket[block->rw][i][block->range];
++		log->data.block.last = log->data.block.cycle[1].last[4];
++		log->data.block.size = log->data.block.cycle[1].last_size;
++		break;
++	case 6:
++		get_common_info(&log->data.ufs.common);
++		log->data.ufs.rw = ufs->rw;
++		for (i = 0; i < 2; i++)
++			log->data.ufs.cycle[i] = ufs->bucket[ufs->rw][i];
++		log->data.ufs.last = log->data.ufs.cycle[1].last_time;
++		log->data.ufs.size = log->data.ufs.cycle[1].last_size;
++		break;
++	default:
++		IO_LOG("io_monitor_global_log", 0x1fc, "unknown io monitor type: %d\n", type);
++	}
++	spin_unlock_irqrestore(&io_monitor_log_spinlock, flags);
++}
++
++static bool start_window(u64 *start, u64 now, unsigned int cycle);
++
++static unsigned int latency_range(u64 ns)
++{
++	static const u64 limits[] = { 100000, 200000, 500000, 2000000,
++		20000000, 100000000, 500000000 };
++	unsigned int i;
++	for (i = 0; i < ARRAY_SIZE(limits); i++)
++		if (ns <= limits[i])
++			return i;
++	return 7;
++}
++
++static void cb_block_bio_queue(void *unused, struct bio *bio)
++{
++	unsigned int rw;
++	u64 now;
++
++	if (!bio)
++		return;
++	rw = bio_op(bio);
++	if (smp_load_acquire(&io_monitor_enabled) && READ_ONCE(block_monitor_enabled) && bio->bi_iter.bi_size && rw < 2) {
++		now = ktime_get_ns();
++		io_monitor_global_info(NULL, 1, bio->bi_iter.bi_sector, bio->bi_iter.bi_size,
++			0, now, rw, NULL, bio);
++		if (READ_ONCE(io_monitor_debug_enabled))
++			IO_LOG("cb_block_bio_queue", 0x46, "%s size: %u bi_sector:%llu current_time:%llu\n",
++				rw ? "write" : "read", bio->bi_iter.bi_size, bio->bi_iter.bi_sector, now);
++	}
++}
++
++static void cb_block_getrq(void *unused, struct bio *bio)
++{
++	unsigned int rw;
++	u64 now;
++
++	if (!bio)
++		return;
++	rw = bio_op(bio);
++	if (smp_load_acquire(&io_monitor_enabled) && READ_ONCE(block_monitor_enabled) && bio->bi_iter.bi_size && rw < 2) {
++		io_monitor_injection(&blk_injection[0]);
++		now = ktime_get_ns();
++		io_monitor_global_info(NULL, 2, bio->bi_iter.bi_sector, bio->bi_iter.bi_size,
++			1, now, rw, bio, bio);
++		if (READ_ONCE(io_monitor_debug_enabled))
++			IO_LOG("cb_block_getrq", 0x67, "%s size: %u bi_sector:%llu current_time:%llu\n",
++				rw ? "write" : "read", bio->bi_iter.bi_size, bio->bi_iter.bi_sector, now);
++	}
++}
++
++static void cb_block_rq_insert(void *unused, struct request *rq)
++{
++	u64 now;
++	if (smp_load_acquire(&io_monitor_enabled) && READ_ONCE(block_monitor_enabled) && blk_rq_bytes(rq) && req_op(rq) < 2) {
++		io_monitor_injection(&blk_injection[1]);
++		now = ktime_get_ns();
++		io_monitor_global_info(NULL, 3, blk_rq_pos(rq), blk_rq_bytes(rq), 2,
++			now, req_op(rq), rq->bio, rq);
++		if (READ_ONCE(io_monitor_debug_enabled))
++			IO_LOG("cb_block_rq_insert", 0x88, "%s size: %u __sector:%llu current_time_ns:%llu\n",
++				req_op(rq) ? "write" : "read", blk_rq_bytes(rq), blk_rq_pos(rq), now);
++	}
++}
++
++static void cb_block_rq_issue(void *unused, struct request *rq)
++{
++	u64 now;
++	if (smp_load_acquire(&io_monitor_enabled) && READ_ONCE(block_monitor_enabled) && blk_rq_bytes(rq) && req_op(rq) < 2) {
++		io_monitor_injection(&blk_injection[2]);
++		/* The block layer owns request timing. */
++		now = ktime_get_ns();
++		io_monitor_global_info(NULL, 4, blk_rq_pos(rq), blk_rq_bytes(rq), 3,
++			now, req_op(rq), rq, rq);
++		if (READ_ONCE(io_monitor_debug_enabled))
++			IO_LOG("cb_block_rq_issue", 0xaa, "%s size: %u __sector:%llu current_time:%llu\n",
++				req_op(rq) ? "write" : "read", blk_rq_bytes(rq), blk_rq_pos(rq), now);
++	}
++}
++
++/* .text+0xe3c..0x2364: independently sampled size/direction buckets. */
++static void cb_block_rq_complete(void *unused, struct request *rq,
++		blk_status_t status, unsigned int bytes)
++{
++	struct xiaomi_io_monitor_event snapshot, *event = &snapshot;
++	struct io_block_bucket *bucket;
++	u64 now, delay[5], threshold;
++	bool reset;
++	unsigned int rw = req_op(rq), range, i, j;
++	unsigned long flags;
++	if (!bytes || !smp_load_acquire(&io_monitor_enabled) || !READ_ONCE(block_monitor_enabled) || rw >= 2)
++		return;
++	threshold = READ_ONCE(block_time_threshold);
++	io_monitor_injection(&blk_injection[3]);
++	now = ktime_get_ns();
++	io_monitor_global_info(event, 5, blk_rq_pos(rq), bytes, 4, now, rw, rq, NULL);
++	for (i = 1; i < 6; i++)
++		if (!event->begin[i])
++			return;
++	range = bytes >= 524288 ? 4 : bytes > 131072 ? 3 : bytes > 32768 ? 2 : bytes > 4096;
++	spin_lock_irqsave(&block_info.lock, flags);
++	block_info.common = event->common;
++	block_info.rw = rw;
++	block_info.range = range;
++	memset(block_info.reserved, 0, sizeof(block_info.reserved));
++	block_info.nr_bytes = bytes;
++	for (j = 0; j < 4; j++)
++		delay[j] = event->delay[j + 2];
++	delay[4] = now - event->begin[1];
++	for (i = 0; i < 2; i++) {
++		bucket = &block_info.bucket[rw][i][range];
++		reset = start_window(&bucket->timestamp, now, i);
++		bucket->rw = rw;
++		bucket->last_size = bytes;
++		if (!reset) {
++			bucket->count++;
++			bucket->total_size += bytes;
++			for (j = 0; j < 5; j++) {
++				bucket->total[j] += delay[j];
++				bucket->avg[j] = bucket->count ? bucket->total[j] / bucket->count : 0;
++				bucket->max[j] = max(bucket->max[j], delay[j]);
++				bucket->last[j] = delay[j];
++				bucket->lat[j][latency_range(delay[j])]++;
++			}
++		} else {
++			bucket->timestamp = now;
++			bucket->count = 1;
++			bucket->total_size = bytes;
++			for (j = 0; j < 5; j++) {
++				bucket->total[j] = delay[j];
++				bucket->avg[j] = delay[j];
++				bucket->max[j] = delay[j];
++				bucket->last[j] = delay[j];
++			}
++			memset(bucket->lat, 0, sizeof(bucket->lat));
++			for (j = 0; j < 5; j++)
++				bucket->lat[j][latency_range(delay[j])] = 1;
++		}
++	}
++	if (block_info.bucket[rw][1][range].last[4] / 1000000 > threshold) {
++		io_monitor_global_log(&block_info, 5);
++		WRITE_ONCE(f2fs_filemap_read_notify, 1);
++		WRITE_ONCE(f2fs_filemap_map_pages_notify, 1);
++		if (READ_ONCE(io_monitor_debug_enabled))
++			IO_LOG("cb_block_rq_complete", 0x12e, "Overtime: %llu\n", delay[4] / 1000000);
++	}
++	spin_unlock_irqrestore(&block_info.lock, flags);
++	if (READ_ONCE(io_monitor_debug_enabled))
++		IO_LOG("cb_block_rq_complete", 0x14a,
++			"%s %d range(%d) __sector:%llu elapse[Q2G]:%llu elapse[G2I]:%llu elapse[I2D]:%llu elapse[D2C]:%llu elapse[Q2C]:%llu begin_time[BLOCK_BIO_QUEUE_TAG]:%llu begin_time[BLOCK_GETRQ_TAG]:%llu begin_time[BLOCK_RQ_INSERT_TAG]:%llu begin_time[BLOCK_RQ_ISSUE_TAG]:%llu begin_time[BLOCK_RQ_COMPLETE_TAG]:%llu current_time:%llu\n",
++			rw ? "write" : "read", bytes, range, blk_rq_pos(rq), event->delay[2],
++			event->delay[3], event->delay[4], event->delay[5], now - event->begin[1],
++			event->begin[1], event->begin[2], event->begin[3], event->begin[4], event->begin[5], now);
++}
++
++/* Keep the two sampling windows independent for each metric. */
++static bool start_window(u64 *start, u64 now, unsigned int cycle)
++{
++	if (*start && (now < *start || now - *start < sample_cycle_config[cycle].ns))
++		return false;
++	*start = now;
++	return true;
++}
++
++static u64 elapsed_end(struct io_fsync *info, u64 start, u64 now)
++{
++	unsigned int i;
++	u64 ns;
++
++	if (!start || now < start)
++		return 0;
++	ns = now - start;
++	for (i = 0; i < 2; i++) {
++		struct io_elapsed *s = &info->cycle[i];
++
++		if (start_window(&info->window[i], now, i))
++			memset(s, 0, sizeof(*s));
++		s->count++;
++		s->total += ns;
++		s->avg = s->total / s->count;
++		s->max = max(s->max, ns);
++		s->last = ns;
++	}
++	return ns;
++}
++
++static void cb_f2fs_sync_file_enter(void *unused, struct inode *inode)
++{
++	u64 now;
++	if (!smp_load_acquire(&io_monitor_enabled) || !READ_ONCE(f2fs_monitor_enabled))
++		return;
++	spin_lock(&f2fs_fsync_info.lock);
++	now = ktime_get_ns();
++	op_begin(&sync_ops, inode, current->pid, 0, now);
++	spin_unlock(&f2fs_fsync_info.lock);
++	if (READ_ONCE(io_monitor_debug_enabled))
++		IO_LOG("cb_f2fs_sync_file_enter", 0x126, "current_time_ns:%llu\n", now);
++}
++
++static void cb_f2fs_sync_file_exit(void *unused, struct inode *inode,
++		int cp_reason, int datasync, int ret)
++{
++	u64 ns, now, threshold;
++	if (!smp_load_acquire(&io_monitor_enabled) || !READ_ONCE(f2fs_monitor_enabled))
++		return;
++	threshold = READ_ONCE(f2fs_time_threshold[0]);
++	io_monitor_injection(&f2fs_injection[0]);
++	spin_lock(&f2fs_fsync_info.lock);
++	now = ktime_get_ns();
++	ns = elapsed_end(&f2fs_fsync_info, op_end(&sync_ops, inode, current->pid, NULL), now);
++	if (ns / 1000000 > threshold) {
++		io_monitor_global_log(&f2fs_fsync_info, 0);
++		if (READ_ONCE(io_monitor_debug_enabled))
++			IO_LOG("cb_f2fs_sync_file_exit", 0x157, "Overtime:%llu\n", ns);
++	}
++	spin_unlock(&f2fs_fsync_info.lock);
++}
++
++static void cb_f2fs_write_checkpoint(void *unused, struct super_block *sb,
++		int reason, u16 phase)
++{
++	u64 now, ns, threshold;
++	if (!smp_load_acquire(&io_monitor_enabled) || !READ_ONCE(f2fs_monitor_enabled))
++		return;
++	threshold = READ_ONCE(f2fs_time_threshold[2]);
++	/* fs/f2fs/f2fs.h, enum f2fs_cp_phase on android17-6.18. */
++	now = ktime_get_ns();
++	if (phase == 0)
++		io_monitor_injection(&f2fs_injection[2]);
++	spin_lock(&f2fs_cp_info.lock);
++	if (phase == 0) {
++		op_begin(&cp_ops, sb, current->pid, 0, now);
++	} else if (phase == 2) {
++		ns = elapsed_end(&f2fs_cp_info, op_end(&cp_ops, sb, current->pid, NULL), now);
++		if (ns / 1000000 > threshold) {
++			io_monitor_global_log(&f2fs_cp_info, 2);
++			if (READ_ONCE(io_monitor_debug_enabled))
++				IO_LOG("cb_f2fs_write_checkpoint", 0xfc, "Overtime:%llu\n", ns);
++		}
++	}
++	spin_unlock(&f2fs_cp_info.lock);
++}
++
++static void cb_f2fs_gc_begin(void *unused, struct super_block *sb,
++		int gc_type, bool no_bg_gc, unsigned int nr_free_secs,
++		long long dirty_nodes, long long dirty_dents, long long dirty_imeta,
++		unsigned int free_sec, unsigned int free_seg, int reserved_seg,
++		unsigned int prefree_seg)
++{
++	u64 now;
++	if (!smp_load_acquire(&io_monitor_enabled) || !READ_ONCE(f2fs_monitor_enabled))
++		return;
++	spin_lock(&f2fs_gc_info.lock);
++	now = ktime_get_ns();
++	op_begin(&gc_ops, sb, current->pid, gc_type == 1, now);
++	spin_unlock(&f2fs_gc_info.lock);
++	if (READ_ONCE(io_monitor_debug_enabled))
++		IO_LOG("cb_f2fs_gc_begin", 100, "current_time_ns:%llu\n", now);
++}
++
++static void cb_f2fs_gc_end(void *unused, struct super_block *sb, int ret,
++		int seg_freed, int sec_freed, long long dirty_nodes,
++		long long dirty_dents, long long dirty_imeta, unsigned int free_sec,
++		unsigned int free_seg, int reserved_seg, unsigned int prefree_seg)
++{
++	u64 start, now, threshold, ns;
++	unsigned int i, gc_tp = 0;
++
++	if (!smp_load_acquire(&io_monitor_enabled) || !READ_ONCE(f2fs_monitor_enabled))
++		return;
++	threshold = READ_ONCE(f2fs_time_threshold[1]);
++	spin_lock(&f2fs_gc_info.lock);
++	start = op_end(&gc_ops, sb, current->pid, &gc_tp);
++	spin_unlock(&f2fs_gc_info.lock);
++	if (!start || !(sb->s_flags & SB_ACTIVE))
++		return;
++	if (gc_tp)
++		io_monitor_injection(&f2fs_injection[1]);
++	now = ktime_get_ns();
++	if (now < start)
++		return;
++	ns = now - start;
++	spin_lock(&f2fs_gc_info.lock);
++	f2fs_gc_info.type = gc_tp;
++	for (i = 0; i < 2; i++) {
++		struct io_gc_elapsed *s = &f2fs_gc_info.cycle[i][gc_tp];
++
++		if (start_window(&gc_window[i][gc_tp], now, i))
++			memset(s, 0, sizeof(*s));
++		s->count++;
++		if (seg_freed > 0)
++			s->segments += seg_freed;
++		s->total += ns;
++		s->avg = s->total / s->count;
++		s->max = max(s->max, ns);
++		s->last = ns;
++	}
++	if (ns / 1000000 > threshold) {
++		io_monitor_global_log(&f2fs_gc_info, 1);
++		if (READ_ONCE(io_monitor_debug_enabled))
++			IO_LOG("cb_f2fs_gc_end", 0xa2, "Overtime:%llu\n", ns);
++	}
++	spin_unlock(&f2fs_gc_info.lock);
++}
++
++static void filemap_record(unsigned int kind, u64 size)
++{
++	struct io_common common = { };
++	struct io_filemap *info;
++	unsigned int task_type, i;
++	u64 now;
++	spinlock_t *lock = &f2fs_read_info.lock;
++	if (!size || !smp_load_acquire(&io_monitor_enabled) || !READ_ONCE(f2fs_monitor_enabled))
++		return;
++	get_common_info(&common);
++	if (common.tgid >= IO_PID_MAX)
++		return;
++	if (common.pid == common.tgid || !strcmp(common.comm, "main_thread"))
++		task_type = 0;
++	else if (!strcmp(common.comm, "RenderThread"))
++		task_type = 1;
++	else
++		return;
++	spin_lock(lock);
++	info = &f2fs_read_info.info[common.tgid];
++	if (info->leader_start != current->group_leader->start_boottime) {
++		memset(info, 0, sizeof(*info));
++		info->leader_start = current->group_leader->start_boottime;
++	}
++	WRITE_ONCE(info->valid, true);
++	info->task_type = task_type;
++	info->common = common;
++	now = ktime_get_ns();
++	for (i = 0; i < 2; i++) {
++		struct io_size_stat *s = &info->stats[task_type][kind][i];
++		if (start_window(&info->window[task_type][kind][i], now, i))
++			memset(s, 0, sizeof(*s));
++		s->count++;
++		s->total += size;
++		s->avg = s->total / s->count;
++		s->max = max(s->max, size);
++		s->last = size;
++		if (READ_ONCE(io_monitor_debug_enabled))
++			IO_LOG(kind ? "cb_filemap_map_pages" : "cb_filemap_read", kind ? 0x1dc : 0x194,
++				"cycle(%d) total_cnt:%llu total_size:%llu avg_size:%llu max_size:%llu current_time_ns:%llu\n",
++				i, s->count, s->total, s->avg, s->max, now);
++	}
++	if (xchg(kind ? &f2fs_filemap_map_pages_notify : &f2fs_filemap_read_notify, 0)) {
++		io_monitor_global_log(info, kind ? 4 : 3);
++	}
++	spin_unlock(lock);
++}
++
++static void cb_filemap_read(void *unused, struct file *file, loff_t pos, size_t size)
++{
++	filemap_record(0, size);
++}
++
++static void cb_filemap_map_pages(void *unused, struct file *file, pgoff_t original, pgoff_t first,
++		pgoff_t last, vm_fault_t ret)
++{
++	if (last >= first)
++		filemap_record(1, (u64)(last - first + 1) << PAGE_SHIFT);
++}
++
++static void cb_android_vh_ufs_send_command(void *unused, struct ufs_hba *hba,
++		struct ufshcd_lrb *lrb)
++{
++	if (READ_ONCE(ufs_monitor_enabled))
++		io_monitor_injection(&ufs_injection);
++}
++
++static void cb_android_vh_ufs_compl_command(void *unused, struct ufs_hba *hba,
++		struct ufshcd_lrb *lrb)
++{
++	u64 now, ns, threshold;
++	bool reset;
++	unsigned int rw, i;
++	u32 bytes;
++	unsigned long flags;
++	if (!smp_load_acquire(&io_monitor_enabled) || !READ_ONCE(ufs_monitor_enabled) || !lrb || !lrb->cmd || !lrb->ucd_req_ptr)
++		return;
++	threshold = READ_ONCE(ufs_time_threshold);
++	switch (lrb->cmd->cmnd[0]) {
++	case 0x08: case 0x28: case 0x88: rw = 0; break;
++	case 0x0a: case 0x2a: case 0x8a: rw = 1; break;
++	default: return;
++	}
++	now = ktime_to_ns(lrb->compl_time_stamp);
++	if (!lrb->issue_time_stamp || now < ktime_to_ns(lrb->issue_time_stamp))
++		return;
++	ns = now - ktime_to_ns(lrb->issue_time_stamp);
++	bytes = be32_to_cpu(lrb->ucd_req_ptr->sc.exp_data_transfer_len);
++	spin_lock_irqsave(&ufs_info.lock, flags);
++	ufs_info.rw = rw;
++	ufs_info.nr_bytes = bytes;
++	for (i = 0; i < 2; i++) {
++		struct io_ufs_bucket *s = &ufs_info.bucket[rw][i];
++		reset = start_window(&ufs_window[rw][i], now, i);
++		s->rw = rw;
++		s->last_time = ns;
++		s->issue = ktime_to_ns(lrb->issue_time_stamp);
++		s->compl = now;
++		s->last_size = bytes;
++		if (!reset) {
++			s->count++;
++			s->total_size += bytes;
++			s->total_time += ns;
++			s->avg_time = s->count ? s->total_time / s->count : 0;
++			s->max_time = max(s->max_time, ns);
++			s->lat[latency_range(ns)]++;
++		} else {
++			ufs_window[rw][i] = now;
++			s->count = 1;
++			s->total_size = bytes;
++			s->total_time = ns;
++			s->avg_time = ns;
++			s->max_time = ns;
++			memset(s->lat, 0, sizeof(s->lat));
++			s->lat[latency_range(ns)] = 1;
++		}
++	}
++	if (ns / 1000000 > threshold) {
++		io_monitor_global_log(&ufs_info, 6);
++		if (READ_ONCE(io_monitor_debug_enabled))
++			IO_LOG("cb_android_vh_ufs_compl_command", 0x79, "Overtime: %llu\n", ns);
++	}
++	spin_unlock_irqrestore(&ufs_info.lock, flags);
++	if (READ_ONCE(io_monitor_debug_enabled))
++		IO_LOG("cb_android_vh_ufs_compl_command", 0x85,
++			"%s %d bytes cost %llu ns begin_time:%llu, current_time:%llu\n",
++			rw ? "write" : "read", bytes, ns, ktime_to_ns(lrb->issue_time_stamp), now);
++}
++
++static const struct io_f2fs_callbacks f2fs_callbacks = {
++	.sync_enter = cb_f2fs_sync_file_enter, .sync_exit = cb_f2fs_sync_file_exit,
++	.gc_begin = cb_f2fs_gc_begin, .gc_end = cb_f2fs_gc_end,
++	.checkpoint = cb_f2fs_write_checkpoint,
++};
++extern struct tracepoint __tracepoint_block_bio_queue;
++extern struct tracepoint __tracepoint_block_getrq;
++extern struct tracepoint __tracepoint_block_rq_insert;
++extern struct tracepoint __tracepoint_block_rq_issue;
++extern struct tracepoint __tracepoint_block_rq_complete;
++extern struct tracepoint __tracepoint_android_vh_filemap_read;
++extern struct tracepoint __tracepoint_android_vh_filemap_map_pages;
++extern struct tracepoint __tracepoint_android_vh_ufs_send_command;
++extern struct tracepoint __tracepoint_android_vh_ufs_compl_command;
++static const struct { struct tracepoint *tp; void *callback; } hooks[] = {
++	{ &__tracepoint_block_bio_queue, cb_block_bio_queue },
++	{ &__tracepoint_block_getrq, cb_block_getrq },
++	{ &__tracepoint_block_rq_insert, cb_block_rq_insert },
++	{ &__tracepoint_block_rq_issue, cb_block_rq_issue },
++	{ &__tracepoint_block_rq_complete, cb_block_rq_complete },
++	{ &__tracepoint_android_vh_filemap_read, cb_filemap_read },
++	{ &__tracepoint_android_vh_filemap_map_pages, cb_filemap_map_pages },
++	{ &__tracepoint_android_vh_ufs_send_command, cb_android_vh_ufs_send_command },
++	{ &__tracepoint_android_vh_ufs_compl_command, cb_android_vh_ufs_compl_command },
++};
++static unsigned int active_hooks;
++
++void io_stop_hooks(void)
++{
++	while (active_hooks) {
++		unsigned int i = --active_hooks;
++		tracepoint_probe_unregister(hooks[i].tp, hooks[i].callback, NULL);
++	}
++	io_f2fs_stop();
++}
++int io_start_hooks(void)
++{
++	int err = io_f2fs_start(&f2fs_callbacks, NULL);
++	if (err)
++		return err;
++	while (active_hooks < ARRAY_SIZE(hooks)) {
++		err = tracepoint_probe_register(hooks[active_hooks].tp,
++					 hooks[active_hooks].callback, NULL);
++		if (err) {
++			io_stop_hooks();
++			return err;
++		}
++		active_hooks++;
++	}
++	return 0;
++}
++
++static int __init io_monitor_init(void)
++{
++	int err = iostat_init();
++	if (err)
++		return err;
++	err = iologbuf_init();
++	if (err)
++		goto free_iostat;
++	err = io_monitor_procfs_init();
++	if (!err)
++		return 0;
++	WRITE_ONCE(io_monitor_enabled, false);
++	io_stop_hooks();
++	f2fs_monitor_mm_exit();
++	iologbuf_mm_exit();
++	iologbuf_exit();
++free_iostat:
++	iostat_exit();
++	return err;
++}
++
++static void __exit io_monitor_exit(void)
++{
++	io_monitor_procfs_exit();
++	WRITE_ONCE(io_monitor_enabled, false);
++	iologbuf_exit();
++	io_stop_hooks();
++	f2fs_monitor_mm_exit();
++	iologbuf_mm_exit();
++	iostat_exit();
++}
++module_init(io_monitor_init);
++module_exit(io_monitor_exit);
++MODULE_DESCRIPTION("io monitor");
++MODULE_VERSION("v1.0");
++MODULE_LICENSE("GPL v2");
+diff --git a/drivers/xiaomi/io_monitor/interfaces.c b/drivers/xiaomi/io_monitor/interfaces.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/xiaomi/io_monitor/interfaces.c
+@@ -0,0 +1,808 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Stock procfs and misc text ABI, recovered from io_monitor.ko. */
++#include <linux/tracepoint.h>
++#include <linux/capability.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/proc_fs.h>
++#include <linux/sched/signal.h>
++#include <linux/seqlock.h>
++#include <linux/slab.h>
++#include <linux/sort.h>
++#include <linux/uaccess.h>
++#include "io_monitor.h"
++static DEFINE_MUTEX(io_control_lock);
++
++/* Keep the stock text format, bounded by the snapshot capacity. */
++#define OUTPUT(m, buf, off, fmt, ...) do { \
++	if (m) seq_printf(m, fmt, ##__VA_ARGS__); \
++	else (off) += scnprintf((buf) + (off), IO_READ_SIZE - (off), fmt, ##__VA_ARGS__); \
++} while (0)
++
++static const char * const io_range_str[] = {
++	"(0, 4K]", "(4K, 32K]", "(32K, 128K]", "(128K, 512K)", "[512K, +∞)",
++};
++static const char * const block_section_str[] = { "Q2G", "G2I", "I2D", "D2C", "Q2C" };
++
++unsigned int f2fs_read_info_output(struct seq_file *m, char *buf, unsigned int off)
++{
++	unsigned int pid, cycle, task, kind;
++	struct io_filemap *info;
++	struct io_filemap snapshot;
++	struct io_size_stat *s;
++	if (m)
++		seq_printf(m, "F2FS_READ:\n");
++	else
++		off += scnprintf(buf + off, IO_READ_SIZE - off, "\nF2FS_READ:\n");
++	for (pid = 0; pid < IO_PID_MAX; pid++) {
++		if (!m && off >= IO_READ_SIZE - 1)
++			break;
++		if (!READ_ONCE(f2fs_read_info.info[pid].valid))
++			continue;
++		spin_lock(&f2fs_read_info.lock);
++		snapshot = f2fs_read_info.info[pid];
++		spin_unlock(&f2fs_read_info.lock);
++		info = &snapshot;
++		OUTPUT(m, buf, off, "timestamp utc_seconds uid ppid pcomm\n");
++		OUTPUT(m, buf, off, "%llu %lld %d %d %s\n", info->common.timestamp,
++			info->common.utc_seconds, info->common.uid, info->common.tgid, info->common.group_leader);
++		for (cycle = 0; cycle < 2; cycle++) {
++			OUTPUT(m, buf, off, "\n%s:\n", sample_cycle_config[cycle].name);
++			OUTPUT(m, buf, off, "task_type read_type total_cnt total_size avg_size max_size\n");
++			for (task = 0; task < 2; task++)
++				for (kind = 0; kind < 2; kind++) {
++
++					s = &info->stats[task][kind][cycle];
++					OUTPUT(m, buf, off, "%s %s %llu %llu %llu %llu\n",
++						task ? "RenderThread" : "main_thread",
++						kind ? "filemap_map_pages" : "filemap_read",
++						s->count, s->total, s->avg, s->max);
++				}
++		}
++	}
++	return off;
++}
++
++int iostat_init(void)
++{
++	iostat_info.info = kvcalloc(IO_PID_MAX, sizeof(*iostat_info.info), GFP_KERNEL);
++	if (!iostat_info.info)
++		return -ENOMEM;
++	mutex_init(&iostat_info.lock);
++	return 0;
++}
++
++void iostat_exit(void)
++{
++	kvfree(iostat_info.info);
++	iostat_info.info = NULL;
++}
++
++static int compare(const void *a, const void *b)
++{
++	const struct io_pio *left = a, *right = b;
++
++	if (left->write_bytes != right->write_bytes)
++		return left->write_bytes > right->write_bytes ? -1 : 1;
++	return (left->pid > right->pid) - (left->pid < right->pid);
++}
++
++static void ioacct_add(struct task_io_accounting *a, const struct task_io_accounting *b)
++{
++	a->rchar += b->rchar;
++	a->wchar += b->wchar;
++	a->syscr += b->syscr;
++	a->syscw += b->syscw;
++	a->read_bytes += b->read_bytes;
++	a->write_bytes += b->write_bytes;
++	a->cancelled_write_bytes += b->cancelled_write_bytes;
++}
++
++/* Snapshot live groups under RCU and sort after leaving the read-side section. */
++unsigned int iostat_output(struct seq_file *m, char *buf, unsigned int off)
++{
++	struct task_struct *task, *thread;
++	struct task_io_accounting acct;
++	struct io_pio *p;
++	unsigned int used = 0;
++	unsigned long flags;
++	int seq;
++	unsigned int i;
++	mutex_lock(&iostat_info.lock);
++	if (!READ_ONCE(iostat_enabled))
++		goto out;
++	rcu_read_lock();
++	for_each_process(task) {
++		if (used == IO_PID_MAX)
++			break;
++		if (!task->pid)
++			continue;
++		p = &iostat_info.info[used++];
++		p->pid = task->pid;
++		get_task_comm(p->comm, task);
++
++		if (task->exit_signal < 0) {
++			acct = task->ioac;
++		} else {
++			seq = 1;
++			do {
++				seq++;
++				flags = read_seqbegin_or_lock_irqsave(&task->signal->stats_lock, &seq);
++				acct = task->signal->ioac;
++				for_each_thread(task, thread)
++					ioacct_add(&acct, &thread->ioac);
++			} while (need_seqretry(&task->signal->stats_lock, seq));
++			done_seqretry_irqrestore(&task->signal->stats_lock, seq, flags);
++		}
++		p->rchar = acct.rchar;
++		p->wchar = acct.wchar;
++		p->syscr = acct.syscr;
++		p->syscw = acct.syscw;
++		p->read_bytes = acct.read_bytes;
++		p->write_bytes = acct.write_bytes;
++		p->cwrite_bytes = acct.cancelled_write_bytes;
++
++		p->valid = true;
++	}
++	rcu_read_unlock();
++	sort(iostat_info.info, used, sizeof(*iostat_info.info), compare, NULL);
++	OUTPUT(m, buf, off, "\niotop10:\npid comm rchar wchar syscr syscw read_bytes write_bytes cwrite_bytes\n");
++	for (i = 0; i < min(10U, used); i++) {
++		p = &iostat_info.info[i];
++		if (p->valid)
++			OUTPUT(m, buf, off, "%d %s %llu %llu %llu %llu %llu %llu %llu\n",
++				p->pid, p->comm, p->rchar, p->wchar, p->syscr, p->syscw,
++				p->read_bytes, p->write_bytes, p->cwrite_bytes);
++	}
++out:
++	mutex_unlock(&iostat_info.lock);
++	return off;
++}
++
++static void elapsed_show(struct seq_file *m, struct io_fsync *info)
++{
++	unsigned int i;
++	seq_printf(m, "cycle\ttotal_cnt\ttotal_time\tavg_time\tmax_time\tlast_time\n");
++	spin_lock(&info->lock);
++	for (i = 0; i < 2; i++) {
++		struct io_elapsed *s = &info->cycle[i];
++		seq_printf(m, "%s\t%llu\t%llu\t%llu\t%llu\t%llu\n", sample_cycle_config[i].name,
++			s->count, s->total, s->avg, s->max, s->last);
++	}
++	spin_unlock(&info->lock);
++}
++
++static void gc_show(struct seq_file *m)
++{
++	unsigned int i;
++	struct io_gc_elapsed *fg, *bg;
++	seq_printf(m, "cycle\ttotal_cnt(fg/bg)\ttotal_seg_cnt(fg/bg)\ttotal_time(fg/bg)\tavg_time(fg/bg)\tmax_time(fg/bg)\tlast_time(fg/bg)\n");
++	spin_lock(&f2fs_gc_info.lock);
++	for (i = 0; i < 2; i++) {
++		fg = &f2fs_gc_info.cycle[i][1];
++		bg = &f2fs_gc_info.cycle[i][0];
++		seq_printf(m, "%s\t%llu/%llu\t%llu/%llu\t%llu/%llu\t%llu/%llu\t%llu/%llu\t%llu/%llu\n",
++			sample_cycle_config[i].name, fg->count, bg->count, fg->segments, bg->segments,
++			fg->total, bg->total, fg->avg, bg->avg, fg->max, bg->max, fg->last, bg->last);
++	}
++	spin_unlock(&f2fs_gc_info.lock);
++}
++
++static void block_show(struct seq_file *m)
++{
++	u64 count = 0, size = 0, time = 0, maximum = 0;
++	unsigned int rw, cycle, range, section, lat;
++	struct io_block_bucket *s;
++	struct io_block *snapshot;
++	unsigned long flags;
++	snapshot = kvzalloc(sizeof(*snapshot), GFP_KERNEL);
++	if (!snapshot)
++		return;
++	spin_lock_irqsave(&block_info.lock, flags);
++	memcpy(snapshot->bucket, block_info.bucket, sizeof(snapshot->bucket));
++	spin_unlock_irqrestore(&block_info.lock, flags);
++	for (rw = 0; rw < 2; rw++) {
++		seq_printf(m, "\n%s:\n", rw ? "Write" : "Read");
++		count = size = time = maximum = 0;
++		seq_printf(m, "all_size_dist(second_10,minutes_1,,)\tall_total_count\tall_avg_size\tall_avg_time\tall_max_time\n");
++		for (cycle = 0; cycle < 2; cycle++) {
++			seq_printf(m, "(");
++			for (range = 0; range < 5; range++) {
++				s = &snapshot->bucket[rw][cycle][range];
++				seq_printf(m, "%llu,", s->total_size);
++				if (cycle != 1)
++					continue;
++				count += s->count;
++				size += s->total_size;
++				time += s->total[4];
++				maximum = max(maximum, s->max[4]);
++			}
++			seq_printf(m, ")");
++		}
++		/* Each direction has independent totals. */
++		seq_printf(m, "\t%llu\t%llu\t%llu\t%llu\n", count,
++			count ? size / count : 0, count ? time / count : 0, maximum);
++		for (cycle = 0; cycle < 2; cycle++) {
++			seq_printf(m, "\n%s\n", sample_cycle_config[cycle].name);
++			for (range = 0; range < 5; range++) {
++				s = &snapshot->bucket[rw][cycle][range];
++				seq_printf(m, "%s\n", io_range_str[range]);
++				seq_printf(m, "blk_section\ttotal_time\tavg_time\tmax_time\tlast_time\tlat_dist\n");
++				for (section = 0; section < 5; section++) {
++					seq_printf(m, "%s\t%llu\t%llu\t%llu\t%llu\t", block_section_str[section],
++						s->total[section], s->avg[section], s->max[section], s->last[section]);
++					for (lat = 0; lat < 8; lat++)
++						seq_printf(m, "%llu,", s->lat[section][lat]);
++					seq_printf(m, "\n");
++				}
++			}
++		}
++	}
++	kvfree(snapshot);
++}
++
++static void ufs_show(struct seq_file *m)
++{
++	unsigned int rw, i, lat;
++	struct io_ufs_bucket *s;
++	unsigned long flags;
++	spin_lock_irqsave(&ufs_info.lock, flags);
++	for (rw = 0; rw < 2; rw++) {
++		seq_printf(m, "\n%s:\n", rw ? "Write" : "Read");
++		seq_printf(m, "cycle\ttotal_cnt\ttotal_size\ttotal_time\tavg_time\tmax_time\tlast_time\tlast_issue_time_stamp\tlast_compl_time_stamp\tlast_size\tlat_dist(,,,)\n");
++		for (i = 0; i < 2; i++) {
++			s = &ufs_info.bucket[rw][i];
++			seq_printf(m, "%s\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t",
++				sample_cycle_config[i].name, s->count, s->total_size, s->total_time, s->avg_time,
++				s->max_time, s->last_time, s->issue, s->compl, s->last_size);
++			for (lat = 0; lat < 8; lat++)
++				seq_printf(m, "%llu,", s->lat[lat]);
++			seq_printf(m, "\n");
++		}
++	}
++	spin_unlock_irqrestore(&ufs_info.lock, flags);
++}
++
++enum io_group { MAIN, F2FS, BLOCK, UFS, IOSTAT };
++struct io_proc_node { const char *name; enum io_group group; umode_t mode; };
++static const struct io_proc_node io_monitor_procfs_node[] = {
++	{ "enable", MAIN, 0660 }, { "debug_enable", MAIN, 0640 },
++	{ "iologbuf_trigger", MAIN, 0660 }, { "reset_stat", MAIN, 0640 },
++	{ "injection_enabled", MAIN, 0640 }, { "f2fs_enabled", F2FS, 0640 },
++	{ "fsync_thresh", F2FS, 0640 }, { "gc_fg_thresh", F2FS, 0640 },
++	{ "cp_thresh", F2FS, 0640 }, { "f2fs_fsync_injection_delay", F2FS, 0640 },
++	{ "f2fs_gc_fg_injection_delay", F2FS, 0640 }, { "f2fs_cp_injection_delay", F2FS, 0640 },
++	{ "f2fs_fsync_info", F2FS, 0440 }, { "f2fs_gc_info", F2FS, 0440 },
++	{ "f2fs_cp_info", F2FS, 0440 }, { "f2fs_read_info", F2FS, 0440 },
++	{ "block_enabled", BLOCK, 0640 }, { "block_thresh", BLOCK, 0640 },
++	{ "blk_injection_q2g_delay", BLOCK, 0640 }, { "blk_injection_g2i_delay", BLOCK, 0640 },
++	{ "blk_injection_i2d_delay", BLOCK, 0640 }, { "blk_injection_d2c_delay", BLOCK, 0640 },
++	{ "block_info", BLOCK, 0440 }, { "ufs_enabled", UFS, 0640 },
++	{ "ufs_thresh", UFS, 0640 }, { "ufs_injection_delay", UFS, 0640 },
++	{ "ufs_info", UFS, 0440 }, { "iostat_enabled", IOSTAT, 0640 },
++	{ "iostat_info", IOSTAT, 0440 },
++};
++static struct proc_dir_entry *io_monitor_procfs[5];
++static const char * const io_dir_name[] = { "io_monitor", "f2fs", "block", "ufs", "iostat" };
++static const char * const show_name[] = { "io_monitor_main_show", "f2fs_monitor_proc_show",
++	"block_monitor_proc_show", "ufs_monitor_proc_show", "iostat_proc_show" };
++static const unsigned int show_line[] = { 0x77, 0x289, 0x19e, 0xc9, 0xfe };
++static const char * const write_name[] = { "io_monitor_main_write", "f2fs_monitor_proc_write",
++	"block_monitor_proc_write", "ufs_monitor_proc_write", "iostat_proc_write" };
++static const unsigned int write_line[] = { 0xc5, 0x274, 0x188, 0xb5, 0xec };
++
++static const struct io_proc_node *file_node(struct file *file)
++{
++	unsigned int i;
++	const char *name = file->f_path.dentry->d_name.name;
++	for (i = 0; i < ARRAY_SIZE(io_monitor_procfs_node); i++)
++		if (!strcmp(name, io_monitor_procfs_node[i].name))
++			return &io_monitor_procfs_node[i];
++	return NULL;
++}
++
++static unsigned int scalar_get(const char *name)
++{
++#define GET(n, v) if (!strcmp(name, n)) return READ_ONCE(v)
++	GET("enable", io_monitor_enabled);
++	GET("debug_enable", io_monitor_debug_enabled);
++	GET("iologbuf_trigger", iologbuf_trigger);
++	GET("injection_enabled", io_monitor_injection_enabled);
++	GET("f2fs_enabled", f2fs_monitor_enabled);
++	GET("fsync_thresh", f2fs_time_threshold[0]);
++	GET("gc_fg_thresh", f2fs_time_threshold[1]);
++	GET("cp_thresh", f2fs_time_threshold[2]);
++	GET("f2fs_fsync_injection_delay", f2fs_injection[0]);
++	GET("f2fs_gc_fg_injection_delay", f2fs_injection[1]);
++	GET("f2fs_cp_injection_delay", f2fs_injection[2]);
++	GET("block_enabled", block_monitor_enabled);
++	GET("block_thresh", block_time_threshold);
++	GET("blk_injection_q2g_delay", blk_injection[0]);
++	GET("blk_injection_g2i_delay", blk_injection[1]);
++	GET("blk_injection_i2d_delay", blk_injection[2]);
++	GET("blk_injection_d2c_delay", blk_injection[3]);
++	GET("ufs_enabled", ufs_monitor_enabled);
++	GET("ufs_thresh", ufs_time_threshold);
++	GET("ufs_injection_delay", ufs_injection);
++	GET("iostat_enabled", iostat_enabled);
++#undef GET
++	return 0;
++}
++
++static int io_monitor_proc_show(struct seq_file *m, void *unused)
++{
++	const struct io_proc_node *node = file_node(m->private);
++	const char *name;
++
++	if (!node)
++		return -ENOENT;
++	name = node->name;
++	if ((node->group == F2FS && (!io_monitor_enabled || !f2fs_monitor_enabled)) ||
++	    (node->group == BLOCK && (!io_monitor_enabled || !block_monitor_enabled)) ||
++	    (node->group == UFS && (!io_monitor_enabled || !ufs_monitor_enabled)) ||
++	    (node->group == IOSTAT && !iostat_enabled)) {
++		seq_printf(m, "%s", node->group == BLOCK ? "io_monitor_enabled and block_monitor_enabled hasn't been set to 1\n" :
++			node->group == UFS ? "Pls set io_monitor_enabled and ufs_monitor_enabled to 1.\n" :
++			node->group == IOSTAT ? "iostat_enabled hasn't been set to 1\n" :
++			"io_monitor_enabled hasn't been set to 1\n");
++		return -EIO;
++	}
++	if (proc_show_enabled || io_monitor_debug_enabled)
++		IO_LOG(show_name[node->group], show_line[node->group], "read %s/%s\n", io_dir_name[node->group], name);
++	if (!strcmp(name, "reset_stat"))
++		return 0;
++	if (!strcmp(name, "f2fs_fsync_info"))
++		elapsed_show(m, &f2fs_fsync_info);
++	else if (!strcmp(name, "f2fs_cp_info"))
++		elapsed_show(m, &f2fs_cp_info);
++	else if (!strcmp(name, "f2fs_gc_info"))
++		gc_show(m);
++	else if (!strcmp(name, "f2fs_read_info"))
++		f2fs_read_info_output(m, NULL, 0);
++	else if (!strcmp(name, "block_info"))
++		block_show(m);
++	else if (!strcmp(name, "ufs_info"))
++		ufs_show(m);
++	else if (!strcmp(name, "iostat_info"))
++		iostat_output(m, NULL, 0);
++	else
++		seq_printf(m, "%d\n", scalar_get(name));
++	return 0;
++}
++
++static int io_monitor_proc_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, io_monitor_proc_show, file);
++}
++
++static void reset_stat(void)
++{
++	f2fs_monitor_reset();
++	block_monitor_reset();
++	ufs_monitor_reset();
++}
++
++static ssize_t io_monitor_proc_write(struct file *file, const char __user *buf,
++		size_t count, loff_t *ppos)
++{
++	const struct io_proc_node *node = file_node(file);
++	const char *name;
++	char text[64] = { };
++	u64 value;
++	size_t size;
++	int ret;
++	if (!node)
++		return -ENOENT;
++	name = node->name;
++	if (!(node->mode & 0222))
++		return -EACCES;
++	if (!count)
++		return 0;
++	if (count >= sizeof(text))
++		return -E2BIG;
++	size = count;
++	if (copy_from_user(text, buf, size))
++		return -EFAULT;
++	text[size] = 0;
++	ret = kstrtoull(text, 10, &value);
++	if (ret)
++		return ret;
++	if (memchr(text, 0, count))
++		return -EINVAL;
++	if (value > INT_MAX)
++		return -ERANGE;
++	if ((strstr(name, "injection") || strstr(name, "delay")) && (!capable(CAP_SYS_ADMIN) || value > 1))
++		return -EPERM;
++	if (!strstr(name, "_thresh") && value > 1)
++		return -EINVAL;
++	if (!strcmp(name, "enable")) {
++		if (value == io_monitor_enabled) {
++			IO_LOG("io_monitor_main_write", 0x9d, "enable has been set to %llu\n", value);
++			return -EINVAL;
++		}
++		if (value == 1) {
++			if (iologbuf_mm_init() < 0)
++				return -ENOMEM;
++			if (f2fs_monitor_mm_init() < 0) {
++				iologbuf_mm_exit();
++				return -ENOMEM;
++			}
++			ret = io_start_hooks();
++			if (ret) {
++				f2fs_monitor_mm_exit();
++				iologbuf_mm_exit();
++				return ret;
++			}
++			reset_stat();
++			smp_store_release(&io_monitor_enabled, true);
++		} else {
++			WRITE_ONCE(io_monitor_enabled, false);
++			io_stop_hooks();
++			f2fs_monitor_mm_exit();
++			iologbuf_mm_exit();
++		}
++	} else if (!strcmp(name, "iologbuf_trigger")) {
++		WRITE_ONCE(iologbuf_trigger, !!value);
++		if (value == 1 && io_monitor_enabled)
++			kill_fasync(&io_monitor_async, SIGIO, POLL_IN);
++	} else if (!strcmp(name, "reset_stat")) {
++		if (value == 1 && io_monitor_enabled) {
++			smp_store_release(&io_monitor_enabled, false);
++			tracepoint_synchronize_unregister();
++			reset_stat();
++			smp_store_release(&io_monitor_enabled, true);
++		}
++	} else {
++#define SET(n, v) if (!strcmp(name, n)) { WRITE_ONCE(v, value); goto done; }
++#define SET_BOOL(n, v) if (!strcmp(name, n)) { WRITE_ONCE(v, !!value); goto done; }
++		SET_BOOL("debug_enable", io_monitor_debug_enabled);
++		SET_BOOL("injection_enabled", io_monitor_injection_enabled);
++		SET_BOOL("f2fs_enabled", f2fs_monitor_enabled);
++		SET("fsync_thresh", f2fs_time_threshold[0]);
++		SET("gc_fg_thresh", f2fs_time_threshold[1]);
++		SET("cp_thresh", f2fs_time_threshold[2]);
++		SET("f2fs_fsync_injection_delay", f2fs_injection[0]);
++		SET("f2fs_gc_fg_injection_delay", f2fs_injection[1]);
++		SET("f2fs_cp_injection_delay", f2fs_injection[2]);
++		SET_BOOL("block_enabled", block_monitor_enabled);
++		SET("block_thresh", block_time_threshold);
++		SET("blk_injection_q2g_delay", blk_injection[0]);
++		SET("blk_injection_g2i_delay", blk_injection[1]);
++		SET("blk_injection_i2d_delay", blk_injection[2]);
++		SET("blk_injection_d2c_delay", blk_injection[3]);
++		SET_BOOL("ufs_enabled", ufs_monitor_enabled);
++		SET("ufs_thresh", ufs_time_threshold);
++		SET("ufs_injection_delay", ufs_injection);
++		SET_BOOL("iostat_enabled", iostat_enabled);
++#undef SET
++#undef SET_BOOL
++	}
++done:
++	IO_LOG(write_name[node->group], write_line[node->group], "write %llu to %s/%s\n",
++		value, io_dir_name[node->group], name);
++	*ppos += size;
++	return size;
++}
++
++static ssize_t control_write(struct file *f, const char __user *b, size_t n, loff_t *off)
++{
++	ssize_t ret;
++	mutex_lock(&io_control_lock);
++	ret = io_monitor_proc_write(f, b, n, off);
++	mutex_unlock(&io_control_lock);
++	return ret;
++}
++static ssize_t control_read(struct file *f, char __user *b, size_t n, loff_t *off)
++{
++	ssize_t ret;
++	mutex_lock(&io_control_lock);
++	ret = seq_read(f, b, n, off);
++	mutex_unlock(&io_control_lock);
++	return ret;
++}
++static loff_t control_seek(struct file *file, loff_t offset, int whence)
++{
++	loff_t ret;
++
++	mutex_lock(&io_control_lock);
++	ret = seq_lseek(file, offset, whence);
++	mutex_unlock(&io_control_lock);
++	return ret;
++}
++
++static const struct proc_ops io_monitor_proc_fops = {
++	.proc_open = io_monitor_proc_open,
++	.proc_read = control_read,
++	.proc_write = control_write,
++	.proc_lseek = control_seek,
++	.proc_release = single_release,
++};
++
++int io_monitor_procfs_init(void)
++{
++	unsigned int i, created = 0, dir;
++	io_monitor_procfs[0] = proc_mkdir(io_dir_name[0], NULL);
++	if (!io_monitor_procfs[0]) {
++		IO_LOG("io_monitor_procfs_init", 0x101, "create io_monitor procfs fails\n");
++		return -EIO;
++	}
++	for (dir = 1; dir < 5; dir++) {
++		io_monitor_procfs[dir] = proc_mkdir(io_dir_name[dir], io_monitor_procfs[0]);
++		if (!io_monitor_procfs[dir]) {
++			IO_LOG("io_monitor_procfs_init", 0x101 + dir * 7, "create %s procfs fails\n", io_dir_name[dir]);
++			goto fail;
++		}
++	}
++	for (i = 0; i < ARRAY_SIZE(io_monitor_procfs_node); i++) {
++		const struct io_proc_node *node = &io_monitor_procfs_node[i];
++		struct proc_dir_entry *entry;
++
++		entry = proc_create(node->name, node->mode, io_monitor_procfs[node->group],
++				    &io_monitor_proc_fops);
++		if (!entry) {
++			IO_LOG("io_monitor_procfs_init", 0x127, "create %s fails\n", node->name);
++			goto fail;
++		}
++		/* Android system services may read metrics and control collection. */
++		proc_set_user(entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
++		created++;
++	}
++	return 0;
++fail:
++	for (i = 0; i < created; i++)
++		remove_proc_entry(io_monitor_procfs_node[i].name,
++			io_monitor_procfs[io_monitor_procfs_node[i].group]);
++	while (dir > 1) {
++		dir--;
++		remove_proc_entry(io_dir_name[dir], io_monitor_procfs[0]);
++	}
++	remove_proc_entry(io_dir_name[0], NULL);
++	return -EIO;
++}
++
++void io_monitor_procfs_exit(void)
++{
++	unsigned int i;
++	for (i = 0; i < ARRAY_SIZE(io_monitor_procfs_node); i++)
++		remove_proc_entry(io_monitor_procfs_node[i].name,
++			io_monitor_procfs[io_monitor_procfs_node[i].group]);
++	for (i = 4; i > 0; i--)
++		remove_proc_entry(io_dir_name[i], io_monitor_procfs[0]);
++	remove_proc_entry(io_dir_name[0], NULL);
++}
++
++static unsigned int common_line(char *buf, unsigned int off,
++		const struct io_common *c, u64 last)
++{
++	return off + scnprintf(buf + off, IO_READ_SIZE - off, "\n%llu %llu %llu %d %d %s %d %s %d %s %c\n",
++		last, c->timestamp, c->utc_seconds, c->uid, c->pid, c->comm,
++		c->ppid, c->pcomm, c->tgid, c->group_leader, c->task_state);
++}
++
++static unsigned int log_head(char *buf, unsigned int off, unsigned int type)
++{
++	static const char * const names[] = { "F2FS_FSYNC", "F2FS_GC", "F2FS_CP",
++		"F2FS_FILEMAP_READ", "F2FS_FILEMAP_MAP_PAGES", "BLOCK_RQ_COMPLETE", "UFSHCD_COMMAND" };
++	const char *fields;
++	unsigned int i;
++	if (off >= IO_READ_SIZE)
++		return off;
++	off += scnprintf(buf + off, IO_READ_SIZE - off, "\n%s:\n", names[type]);
++	if (off >= IO_READ_SIZE)
++		return off;
++	off += scnprintf(buf + off, IO_READ_SIZE - off,
++		type >= 5 ? "op nr_bytes elapse_time timestamp utc_seconds uid pid comm ppid pcomm tgid group_leader task_state\n" :
++		type >= 3 ? "last_size timestamp utc_seconds uid pid comm ppid pcomm tgid group_leader task_state\n" :
++		"last_elapse_time timestamp utc_seconds uid pid comm ppid pcomm tgid group_leader task_state\n");
++	fields = type == 1 ? "/total_cnt total_seg_cnt total_time avg_time max_time last_time\n" :
++		type >= 3 && type <= 4 ? "/total_cnt total_size avg_size max_size last_size\n" :
++		type == 5 ? "/total_cnt total_size last_size\nQ2G/total avg max last lat_range(0~100us,100~200us,200~500us,500us~2ms,2~20ms,20~100ms,100~500ms,500~Max\nG2I/total avg max last lat_range(...)\nI2D/total avg max last lat_range(...)\nD2C/total avg max last lat_range(...)\nQ2C/total avg max last lat_range(...)\n" :
++		type == 6 ? "/total_cnt total_size last_size\ntotal avg max last(elapse,issue,compl) lat_range(0~100us,100~200us,200~500us,500us~2ms,2~20ms,20~100ms,100~500ms,500~Max\n" :
++		"/total_cnt total_time avg_time max_time last_time\n";
++	for (i = 0; i < 2 && off < IO_READ_SIZE; i++) {
++		if (type < 3)
++			off += scnprintf(buf + off, IO_READ_SIZE - off, "%.*s%.*s", 64,
++				sample_cycle_config[i].name, 128, fields);
++		else
++			off += scnprintf(buf + off, IO_READ_SIZE - off, "%s%s", sample_cycle_config[i].name, fields);
++	}
++	return off;
++}
++
++static unsigned int log_write(char *buf, unsigned int off, const struct io_log *log)
++{
++	unsigned int i, j, k;
++	const struct io_common *c;
++	switch (log->type) {
++	case 0:
++	case 2:
++		off = common_line(buf, off, &log->data.elapsed.common, log->data.elapsed.last);
++		for (i = 0; i < 2; i++) {
++			const struct io_elapsed *s = &log->data.elapsed.cycle[i];
++			off += scnprintf(buf + off, IO_READ_SIZE - off, "%llu %llu %llu %llu %llu\n", s->count, s->total, s->avg, s->max, s->last);
++		}
++		break;
++	case 1:
++		off = common_line(buf, off, &log->data.gc.common, log->data.gc.last);
++		for (i = 0; i < 2; i++) {
++			const struct io_gc_elapsed *s = &log->data.gc.cycle[i];
++			off += scnprintf(buf + off, IO_READ_SIZE - off, "%llu %llu %llu %llu %llu %llu\n",
++				s->count, s->segments, s->total, s->avg, s->max, s->last);
++		}
++		break;
++	case 3:
++	case 4:
++		off = common_line(buf, off, &log->data.filemap.common, log->data.filemap.last);
++		for (i = 0; i < 2; i++) {
++			const struct io_size_stat *s = &log->data.filemap.cycle[i];
++			off += scnprintf(buf + off, IO_READ_SIZE - off, "%llu %llu %llu %llu %llu\n", s->count, s->total, s->avg, s->max, s->last);
++		}
++		break;
++	case 5:
++	case 6:
++		c = log->type == 5 ? &log->data.block.common : &log->data.ufs.common;
++		off += scnprintf(buf + off, IO_READ_SIZE - off, "\n%s %llu %llu %llu %llu %d %d %s %d %s %d %s %c\n",
++			(log->type == 5 ? log->data.block.rw : log->data.ufs.rw) ? "write" : "read",
++			log->type == 5 ? log->data.block.size : log->data.ufs.size,
++			log->type == 5 ? log->data.block.last : log->data.ufs.last,
++			c->timestamp, c->utc_seconds, c->uid, c->pid, c->comm, c->ppid, c->pcomm,
++			c->tgid, c->group_leader, c->task_state);
++		for (i = 0; i < 2; i++) {
++			if (log->type == 5) {
++				const struct io_block_bucket *s = &log->data.block.cycle[i];
++				off += scnprintf(buf + off, IO_READ_SIZE - off, "%llu %llu %llu\n", s->count, s->total_size, s->last_size);
++				for (j = 0; j < 5; j++) {
++					off += scnprintf(buf + off, IO_READ_SIZE - off, "%llu %llu %llu %llu ", s->total[j], s->avg[j], s->max[j], s->last[j]);
++					if (off >= IO_READ_SIZE - 1)
++						return off;
++					off += scnprintf(buf + off, IO_READ_SIZE - off, "(");
++					for (k = 0; k < 8; k++)
++						off += scnprintf(buf + off, IO_READ_SIZE - off, "%llu,", s->lat[j][k]);
++					off += scnprintf(buf + off, IO_READ_SIZE - off, ")\n");
++				}
++			} else {
++				const struct io_ufs_bucket *s = &log->data.ufs.cycle[i];
++				off += scnprintf(buf + off, IO_READ_SIZE - off, "%llu %llu %llu\n%llu %llu %llu %llu %llu %llu ",
++					s->count, s->total_size, s->last_size, s->total_time, s->avg_time, s->max_time,
++					s->last_time, s->issue, s->compl);
++				if (off >= IO_READ_SIZE - 1)
++					return off;
++				off += scnprintf(buf + off, IO_READ_SIZE - off, "(");
++				for (k = 0; k < 8; k++)
++					off += scnprintf(buf + off, IO_READ_SIZE - off, "%llu,", s->lat[k]);
++				off += scnprintf(buf + off, IO_READ_SIZE - off, ")\n");
++			}
++		}
++		break;
++	}
++	return off;
++}
++
++/* One immutable snapshot per read sequence, including short userspace reads. */
++struct io_reader {
++	char *buffer;
++	size_t length;
++	struct mutex lock;
++};
++
++static size_t format_snapshot(char *buf)
++{
++	unsigned int off = 0, index, i, logs;
++
++	logs = __io_monitor_log_ctrl.count;
++	index = __io_monitor_log_ctrl.index;
++	IO_LOG("copy_log_to_buf", 0x163, "log_count: %d, log_index: %d\n", logs, index);
++	for (i = 0; i < logs && off < IO_READ_SIZE - 1; i++) {
++		const struct io_log *log;
++		index = (index ? index : logs) - 1;
++		log = &__io_monitor_log_ctrl.buf[index];
++		if (log->type > 6) {
++			IO_LOG("write_head_to_buf", 0xb0, "unknown io monitor type: %d\n", log->type);
++			IO_LOG("write_log_to_buf", 0x142, "unknown io monitor type: %d\n", log->type);
++			continue;
++		}
++		off = log_head(buf, off, log->type);
++		off = log_write(buf, off, log);
++	}
++	if (READ_ONCE(f2fs_monitor_enabled))
++		off = f2fs_read_info_output(NULL, buf, off);
++	return iostat_output(NULL, buf, off);
++}
++
++static int io_monitor_dev_open(struct inode *inode, struct file *file)
++{
++	struct io_reader *reader = kzalloc(sizeof(*reader), GFP_KERNEL);
++
++	if (!reader)
++		return -ENOMEM;
++	mutex_init(&reader->lock);
++	file->private_data = reader;
++	return nonseekable_open(inode, file);
++}
++
++static ssize_t io_monitor_dev_read(struct file *file, char __user *user,
++				  size_t count, loff_t *ppos)
++{
++	struct io_reader *reader = file->private_data;
++	ssize_t ret;
++
++	if (!count)
++		return 0;
++	mutex_lock(&reader->lock);
++	if (reader->buffer && *ppos == reader->length && (file->f_flags & FASYNC)) {
++		kvfree(reader->buffer);
++		reader->buffer = NULL;
++		*ppos = 0;
++	}
++	if (!reader->buffer) {
++		mutex_lock(&io_control_lock);
++		if (!io_monitor_enabled) {
++			ret = -ENODATA;
++			goto unlock_control;
++		}
++		reader->buffer = kvzalloc(IO_READ_SIZE, GFP_KERNEL);
++		if (!reader->buffer) {
++			ret = -ENOMEM;
++			goto unlock_control;
++		}
++		smp_store_release(&io_monitor_enabled, false);
++		tracepoint_synchronize_unregister();
++		reader->length = format_snapshot(reader->buffer);
++		smp_store_release(&io_monitor_enabled, true);
++		mutex_unlock(&io_control_lock);
++	}
++	ret = simple_read_from_buffer(user, count, ppos, reader->buffer, reader->length);
++	if (ret == 0) {
++		kvfree(reader->buffer);
++		reader->buffer = NULL;
++		reader->length = 0;
++		*ppos = 0;
++	}
++	mutex_unlock(&reader->lock);
++	return ret;
++
++unlock_control:
++	mutex_unlock(&io_control_lock);
++	mutex_unlock(&reader->lock);
++	return ret;
++}
++
++static int io_monitor_dev_fasync(int fd, struct file *file, int on)
++{
++	return fasync_helper(fd, file, on, &io_monitor_async);
++}
++
++static int io_monitor_dev_release(struct inode *inode, struct file *file)
++{
++	struct io_reader *reader = file->private_data;
++
++	io_monitor_dev_fasync(-1, file, 0);
++	kvfree(reader->buffer);
++	kfree(reader);
++	return 0;
++}
++static const struct file_operations io_monitor_dev_operations = {
++	.owner = THIS_MODULE,
++	.read = io_monitor_dev_read,
++	.open = io_monitor_dev_open,
++	.release = io_monitor_dev_release,
++	.fasync = io_monitor_dev_fasync,
++};
++static struct miscdevice io_monitor_miscdevice = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "io_monitor",
++	.fops = &io_monitor_dev_operations,
++};
++int iologbuf_init(void)
++{
++	int ret = misc_register(&io_monitor_miscdevice);
++	if (!ret)
++		IO_LOG("iologbuf_init", 0x2ed, "%s ok\n", "iologbuf_init");
++	return ret;
++}
++
++void iologbuf_exit(void)
++{
++	misc_deregister(&io_monitor_miscdevice);
++	IO_LOG("iologbuf_exit", 0x2f6, "%s\n", "iologbuf_exit");
++}
+diff --git a/drivers/xiaomi/io_monitor/io_monitor.h b/drivers/xiaomi/io_monitor/io_monitor.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/xiaomi/io_monitor/io_monitor.h
+@@ -0,0 +1,147 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef XIAOMI_IO_MONITOR_H
++#define XIAOMI_IO_MONITOR_H
++
++#include <linux/fs.h>
++#include <linux/mutex.h>
++#include <linux/seq_file.h>
++#include <linux/spinlock.h>
++
++#define IO_PID_MAX 32768
++#define IO_INFO_MAX 4853
++#define IO_LOG_MAX 855
++#define IO_READ_SIZE 0x400000
++
++struct io_cycle { unsigned int id; const char *name; u64 ns; };
++struct io_common {
++	u64 timestamp, utc_seconds;
++	char comm[16], pcomm[16], group_leader[16];
++	unsigned int uid, pid, ppid, tgid;
++	char task_state;
++	char padding[7];
++};
++struct xiaomi_io_monitor_event {
++	struct io_common common;
++	u8 action, rw;
++	u16 padding;
++	unsigned int nr_bytes;
++	u64 sector;
++	const void *identity;
++	u64 begin[6], delay[6], tail;
++};
++struct io_elapsed { u64 count, total, avg, max, last, begin; };
++struct io_fsync {
++	spinlock_t lock;
++	u32 padding;
++	struct io_elapsed cycle[2];
++	u64 window[2];
++};
++struct io_gc_elapsed { u64 count, segments, total, avg, max, last, begin; };
++struct io_gc {
++	u32 type;
++	spinlock_t lock;
++	struct io_gc_elapsed cycle[2][2];
++};
++struct io_size_stat { u64 count, total, avg, max, last; };
++struct io_filemap {
++	u8 valid;
++	u8 padding[3];
++	u32 task_type;
++	struct io_common common;
++	u64 leader_start;
++	u64 window[2][2][2];
++	struct io_size_stat stats[2][2][2]; /* task, read/map, cycle */
++};
++struct io_filemap_ctrl { spinlock_t lock; struct io_filemap *info; };
++struct io_block_bucket {
++	u64 timestamp;
++	u32 rw, padding;
++	u64 count, total_size, last_size;
++	u64 total[5], avg[5], max[5], last[5];
++	u64 reserved[4];
++	u64 lat[5][8];
++};
++struct io_block {
++	struct io_common common;
++	u32 rw, range;
++	u64 reserved[4], nr_bytes;
++	spinlock_t lock;
++	u32 padding;
++	struct io_block_bucket bucket[2][2][5]; /* rw, cycle, size */
++};
++struct io_ufs_bucket {
++	u8 rw;
++	u8 padding[7];
++	u64 count, total_size, total_time, avg_time, max_time;
++	u64 last_time, issue, compl, last_size, lat[8];
++};
++struct io_ufs {
++	u32 rw, padding;
++	u64 nr_bytes;
++	spinlock_t lock;
++	u32 padding2;
++	struct io_ufs_bucket bucket[2][2];
++};
++struct io_log {
++	u32 type, padding;
++	union {
++		struct { struct io_common common; u64 last; struct io_elapsed cycle[2]; } elapsed;
++		struct { struct io_common common; u64 reserved, last; struct io_gc_elapsed cycle[2]; } gc;
++		struct { u32 task_type, padding; u64 last; struct io_common common; struct io_size_stat cycle[2]; } filemap;
++		struct { struct io_common common; u32 rw, range; u64 last, size; struct io_block_bucket cycle[2]; } block;
++		struct { struct io_common common; u32 rw, padding; u64 last, size; struct io_ufs_bucket cycle[2]; } ufs;
++	} data;
++};
++struct io_ring_info { u32 index, count; struct xiaomi_io_monitor_event *buf; };
++struct io_ring_log { u32 index, count; u64 reserved; struct io_log *buf; };
++struct io_pio {
++	u8 valid;
++	u8 padding[3];
++	u32 pid;
++	char comm[16];
++	u64 rchar, wchar, syscr, syscw, read_bytes, write_bytes, cwrite_bytes;
++};
++struct io_iostat { struct io_pio *info; struct mutex lock; };
++
++extern bool io_monitor_enabled, io_monitor_debug_enabled, proc_show_enabled;
++extern bool io_monitor_injection_enabled, iologbuf_trigger;
++extern bool block_monitor_enabled, f2fs_monitor_enabled, ufs_monitor_enabled, iostat_enabled;
++extern int block_time_threshold, f2fs_time_threshold[3], ufs_time_threshold;
++extern int blk_injection[4], f2fs_injection[3], ufs_injection;
++extern unsigned int f2fs_filemap_read_notify, f2fs_filemap_map_pages_notify;
++extern struct io_cycle sample_cycle_config[2];
++extern struct io_fsync f2fs_fsync_info, f2fs_cp_info;
++extern struct io_gc f2fs_gc_info;
++extern struct io_filemap_ctrl f2fs_read_info;
++extern struct io_block block_info;
++extern struct io_ufs ufs_info;
++extern struct io_ring_info __io_monitor_info_ctrl;
++extern struct io_ring_log __io_monitor_log_ctrl;
++extern struct io_iostat iostat_info;
++extern struct fasync_struct *io_monitor_async;
++
++#define IO_LOG(fn, line, fmt, ...) pr_info("[IO_MONITOR] [%-16s] %20s:%-4d " fmt, current->comm, fn, line, ##__VA_ARGS__)
++#define IO_PRINT(fmt, ...) IO_LOG(__func__, __LINE__, fmt, ##__VA_ARGS__)
++
++int io_start_hooks(void);
++void io_stop_hooks(void);
++void get_common_info(struct io_common *common);
++void io_monitor_injection(int *delay);
++void io_monitor_global_log(void *info, int type);
++void f2fs_monitor_reset(void);
++void block_monitor_reset(void);
++void ufs_monitor_reset(void);
++int f2fs_monitor_mm_init(void);
++void f2fs_monitor_mm_exit(void);
++int iologbuf_mm_init(void);
++void iologbuf_mm_exit(void);
++int io_monitor_procfs_init(void);
++void io_monitor_procfs_exit(void);
++int iologbuf_init(void);
++void iologbuf_exit(void);
++int iostat_init(void);
++void iostat_exit(void);
++unsigned int f2fs_read_info_output(struct seq_file *m, char *buf, unsigned int off);
++unsigned int iostat_output(struct seq_file *m, char *buf, unsigned int off);
++
++#endif
+diff --git a/drivers/xiaomi/io_monitor/f2fs_probes.c b/drivers/xiaomi/io_monitor/f2fs_probes.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/xiaomi/io_monitor/f2fs_probes.c
+@@ -0,0 +1,79 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/string.h>
++#include <linux/tracepoint.h>
++#include "f2fs_probes.h"
++
++static struct io_f2fs_probe {
++	const char *name;
++	struct tracepoint *point;
++	void *callback;
++} probes[] = {
++	{ .name = "f2fs_sync_file_enter" },
++	{ .name = "f2fs_sync_file_exit" },
++	{ .name = "f2fs_gc_begin" },
++	{ .name = "f2fs_gc_end" },
++	{ .name = "f2fs_write_checkpoint" },
++};
++
++static unsigned int registered;
++static void *context;
++
++static void find_point(struct tracepoint *point, void *unused)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(probes); i++)
++		if (!strcmp(point->name, probes[i].name))
++			probes[i].point = point;
++}
++
++void io_f2fs_stop(void)
++{
++	if (!registered)
++		return;
++	while (registered) {
++		struct io_f2fs_probe *probe = &probes[--registered];
++
++		tracepoint_probe_unregister(probe->point, probe->callback, context);
++	}
++	tracepoint_synchronize_unregister();
++	context = NULL;
++}
++
++int io_f2fs_start(const struct io_f2fs_callbacks *callbacks, void *data)
++{
++	unsigned int i;
++	int ret;
++
++	if (registered)
++		return -EBUSY;
++	if (!callbacks || !callbacks->sync_enter || !callbacks->sync_exit ||
++	    !callbacks->gc_begin || !callbacks->gc_end || !callbacks->checkpoint)
++		return -EINVAL;
++
++	probes[0].callback = callbacks->sync_enter;
++	probes[1].callback = callbacks->sync_exit;
++	probes[2].callback = callbacks->gc_begin;
++	probes[3].callback = callbacks->gc_end;
++	probes[4].callback = callbacks->checkpoint;
++	for (i = 0; i < ARRAY_SIZE(probes); i++)
++		probes[i].point = NULL;
++	for_each_kernel_tracepoint(find_point, NULL);
++	for (i = 0; i < ARRAY_SIZE(probes); i++)
++		if (!probes[i].point)
++			return -ENOENT;
++
++	context = data;
++	for (i = 0; i < ARRAY_SIZE(probes); i++) {
++		ret = tracepoint_probe_register(probes[i].point, probes[i].callback, data);
++		if (ret) {
++			io_f2fs_stop();
++			context = NULL;
++			return ret;
++		}
++		registered++;
++	}
++	return 0;
++}
+diff --git a/drivers/xiaomi/io_monitor/f2fs_probes.h b/drivers/xiaomi/io_monitor/f2fs_probes.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/xiaomi/io_monitor/f2fs_probes.h
+@@ -0,0 +1,26 @@
++// SPDX-License-Identifier: GPL-2.0
++#ifndef ONYX_IO_MONITOR_F2FS_PROBES_H
++#define ONYX_IO_MONITOR_F2FS_PROBES_H
++
++#include <linux/types.h>
++
++struct inode;
++struct super_block;
++
++/* Callbacks run in tracepoint context. The owner keeps data alive until stop. */
++struct io_f2fs_callbacks {
++	void (*sync_enter)(void *, struct inode *);
++	void (*sync_exit)(void *, struct inode *, int, int, int);
++	void (*gc_begin)(void *, struct super_block *, int, bool, unsigned int,
++			 long long, long long, long long, unsigned int, unsigned int,
++			 int, unsigned int);
++	void (*gc_end)(void *, struct super_block *, int, int, int, long long,
++		       long long, long long, unsigned int, unsigned int, int, unsigned int);
++	void (*checkpoint)(void *, struct super_block *, int, u16);
++};
++
++/* Module init/exit serialize these calls. One monitor instance is supported. */
++int io_f2fs_start(const struct io_f2fs_callbacks *callbacks, void *data);
++void io_f2fs_stop(void);
++
++#endif
+diff --git a/Kconfig b/Kconfig
+--- a/Kconfig
++++ b/Kconfig
+@@ -1626,3 +1626,13 @@
+ 	tristate "Onyx hardware information buffer"
+ 	depends on QCOM_MINIDUMP
+ 	default m
++
++config ONYX_IO_MONITOR
++	tristate "Onyx storage I/O monitor"
++	depends on ARM64 && BLOCK && F2FS_FS && SCSI_UFSHCD
++	depends on TRACEPOINTS && ANDROID_VENDOR_HOOKS
++	depends on TASK_IO_ACCOUNTING && TASK_XACCT && PROC_FS
++	default m
++	help
++	  Collect F2FS, filemap, block, UFS and task I/O statistics on demand.
++	  Userspace controls collection through /proc/io_monitor.
+diff --git a/platform_defconfig b/platform_defconfig
+--- a/platform_defconfig
++++ b/platform_defconfig
+@@ -494,3 +494,4 @@
+ 
+ # Native external USB wireless drivers; retain provider options above.
+ CONFIG_ONYX_HARDWAREINFO=m
++CONFIG_ONYX_IO_MONITOR=m
