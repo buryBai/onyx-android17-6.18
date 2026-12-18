@@ -196,7 +196,7 @@ def verify_hardwareinfo(source, output, *, artifact=None):
     if 'hardwareinfo.ko' not in load_entries:
         minidump_index = load_entries.index('minidump.ko')
         load_entries.insert(minidump_index + 1, 'hardwareinfo.ko')
-        load_path.write_text(''.join(name + '\\n' for name in load_entries))
+        load_path.write_text(''.join(name + '\n' for name in load_entries))
         receipt['sha256'][load_path.name] = digest(load_path.read_bytes())
         (output / 'onyx-source-build.json').write_bytes(json_bytes(receipt))
     if load_entries.index('minidump.ko') >= load_entries.index('hardwareinfo.ko'):
