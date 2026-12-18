@@ -1,0 +1,147 @@
+diff --git a/drivers/xiaomi/hardwareinfo/hardwareinfo.c b/drivers/xiaomi/hardwareinfo/hardwareinfo.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/xiaomi/hardwareinfo/hardwareinfo.c
+@@ -0,0 +1,122 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Compatibility implementation of the Onyx hardware-info sysfs buffer. */
++#include <linux/errno.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/kobject.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/sysfs.h>
++#include <soc/qcom/minidump.h>
++
++#define HARDWAREINFO_SIZE 4096
++#define HARDWAREINFO_WRITE_SIZE 255
++
++static DEFINE_MUTEX(hardwareinfo_mutex);
++static char *hardwareinfo_buffer;
++static struct kobject *hardwareinfo_kobj;
++static struct md_region hardwareinfo_region;
++
++static ssize_t hardw_info_show(struct kobject *kobj,
++			      struct kobj_attribute *attr, char *buf)
++{
++	ssize_t count;
++
++	mutex_lock(&hardwareinfo_mutex);
++	count = sysfs_emit(buf, "%s\n", hardwareinfo_buffer);
++	mutex_unlock(&hardwareinfo_mutex);
++	return count;
++}
++
++static ssize_t hardw_info_store(struct kobject *kobj,
++			       struct kobj_attribute *attr,
++			       const char *buf, size_t count)
++{
++	size_t length = strnlen(buf, min_t(size_t, count, HARDWAREINFO_WRITE_SIZE));
++	size_t used;
++
++	/* The original interface appends up to 255 bytes per write. */
++	if (!length)
++		return -EPERM;
++	mutex_lock(&hardwareinfo_mutex);
++	used = strlen(hardwareinfo_buffer);
++	if (length >= HARDWAREINFO_SIZE - used) {
++		mutex_unlock(&hardwareinfo_mutex);
++		return -EPERM;
++	}
++	memcpy(hardwareinfo_buffer + used, buf, length);
++	hardwareinfo_buffer[used + length] = '\0';
++	mutex_unlock(&hardwareinfo_mutex);
++	return count;
++}
++
++static struct kobj_attribute hardw_info_attr =
++	__ATTR(hardw_info, 0600, hardw_info_show, hardw_info_store);
++
++static struct attribute *hardwareinfo_attrs[] = {
++	&hardw_info_attr.attr,
++	NULL,
++};
++
++static const struct attribute_group hardwareinfo_group = {
++	.attrs = hardwareinfo_attrs,
++};
++
++static void hardwareinfo_release_buffer(void)
++{
++	int ret = msm_minidump_remove_region(&hardwareinfo_region);
++
++	/* A failed removal must leave the dump's physical buffer allocated. */
++	if (ret < 0) {
++		pr_err("hardwareinfo: minidump removal failed: %d\n", ret);
++		return;
++	}
++	kfree(hardwareinfo_buffer);
++	hardwareinfo_buffer = NULL;
++}
++
++static int __init hardwareinfo_init(void)
++{
++	int ret;
++
++	hardwareinfo_buffer = kzalloc(HARDWAREINFO_SIZE, GFP_KERNEL);
++	if (!hardwareinfo_buffer)
++		return -ENOMEM;
++	strscpy(hardwareinfo_region.name, "HARDW_INFO",
++		sizeof(hardwareinfo_region.name));
++	hardwareinfo_region.virt_addr = (unsigned long)hardwareinfo_buffer;
++	hardwareinfo_region.phys_addr = virt_to_phys(hardwareinfo_buffer);
++	hardwareinfo_region.size = HARDWAREINFO_SIZE;
++	ret = msm_minidump_add_region(&hardwareinfo_region);
++	if (ret < 0) {
++		kfree(hardwareinfo_buffer);
++		hardwareinfo_buffer = NULL;
++		return ret;
++	}
++	hardwareinfo_kobj = kobject_create_and_add("hardware_info_to_dump", kernel_kobj);
++	if (!hardwareinfo_kobj) {
++		hardwareinfo_release_buffer();
++		return -ENOMEM;
++	}
++	ret = sysfs_create_group(hardwareinfo_kobj, &hardwareinfo_group);
++	if (ret) {
++		kobject_put(hardwareinfo_kobj);
++		hardwareinfo_release_buffer();
++	}
++	return ret;
++}
++
++static void __exit hardwareinfo_exit(void)
++{
++	sysfs_remove_group(hardwareinfo_kobj, &hardwareinfo_group);
++	kobject_put(hardwareinfo_kobj);
++	hardwareinfo_release_buffer();
++}
++
++module_init(hardwareinfo_init);
++module_exit(hardwareinfo_exit);
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("Onyx hardware information sysfs and minidump buffer");
+diff --git a/Kconfig b/Kconfig
+--- a/Kconfig
++++ b/Kconfig
+@@ -1621,3 +1621,8 @@
+ 	bool "Xiaomi hang detect minidump logging"
+ 	depends on MI_HANG_DETECT
+ 	default y
++
++config ONYX_HARDWAREINFO
++	tristate "Onyx hardware information buffer"
++	depends on QCOM_MINIDUMP
++	default m
+diff --git a/platform_defconfig b/platform_defconfig
+--- a/platform_defconfig
++++ b/platform_defconfig
+@@ -493,3 +493,4 @@
+ CONFIG_ONYX_MTDOOPS=m
+ 
+ # Native external USB wireless drivers; retain provider options above.
++CONFIG_ONYX_HARDWAREINFO=m
