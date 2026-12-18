@@ -1,0 +1,194 @@
+diff --git a/drivers/xiaomi/kshrink_slabd/shrink_async.c b/drivers/xiaomi/kshrink_slabd/shrink_async.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/xiaomi/kshrink_slabd/shrink_async.c
+@@ -0,0 +1,165 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Onyx asynchronous slab reclaim for Android 17.
++ * One request can be outstanding. Never suppress a synchronous reclaim
++ * unless this worker has taken ownership of the exact request.
++ */
++#include <linux/completion.h>
++#include <linux/cpufreq.h>
++#include <linux/freezer.h>
++#include <linux/jiffies.h>
++#include <linux/kthread.h>
++#include <linux/memcontrol.h>
++#include <linux/module.h>
++#include <linux/sched/mm.h>
++#include <linux/sched/signal.h>
++#include <linux/wait.h>
++#include <trace/hooks/vmscan.h>
++
++/* Exported by Android common mm/shrinker.c, declared in mm/internal.h. */
++extern unsigned long shrink_slab(gfp_t gfp_mask, int nid,
++				 struct mem_cgroup *memcg, int priority);
++
++struct slab_request {
++	gfp_t mask;
++	int nid;
++	struct mem_cgroup *memcg;
++	int priority;
++};
++
++static struct task_struct *worker;
++static DECLARE_WAIT_QUEUE_HEAD(work_wait);
++static DECLARE_COMPLETION(worker_ready);
++static DEFINE_SPINLOCK(request_lock);
++static struct slab_request request;
++static bool pending;
++static unsigned long last_dispatch;
++
++static void should_shrink_async(void *unused, gfp_t mask, int nid,
++				struct mem_cgroup *memcg, int priority,
++				bool *bypass)
++{
++	unsigned long flags, now;
++	bool foreground;
++
++	if (*bypass || current == worker || priority <= 0 ||
++	    !(mask & __GFP_DIRECT_RECLAIM))
++		return;
++
++	/* Keep foreground work responsive, rate limit background handoffs. */
++	foreground = !(current->flags & (PF_KSWAPD | PF_KTHREAD)) &&
++		     READ_ONCE(current->signal->oom_score_adj) == 0;
++	spin_lock_irqsave(&request_lock, flags);
++	now = jiffies;
++	if (pending || (!foreground && time_before(now, last_dispatch + HZ)) ||
++	    !mem_cgroup_tryget_online(memcg)) {
++		spin_unlock_irqrestore(&request_lock, flags);
++		return;
++	}
++
++	request = (struct slab_request) {
++		.mask = mask,
++		.nid = nid,
++		.memcg = memcg,
++		.priority = priority,
++	};
++	last_dispatch = now;
++	/* Publish all fields together. The worker owns the slot until put. */
++	smp_store_release(&pending, true);
++	spin_unlock_irqrestore(&request_lock, flags);
++	*bypass = true;
++	wake_up(&work_wait);
++}
++
++static void reclaim_request(void)
++{
++	unsigned long flags;
++	unsigned int saved;
++
++	/* The worker must be allowed to allocate in order to free memory. */
++	saved = memalloc_noreclaim_save();
++	current->flags |= PF_KSWAPD;
++	shrink_slab(request.mask, request.nid, request.memcg, request.priority);
++	current->flags &= ~PF_KSWAPD;
++	memalloc_noreclaim_restore(saved);
++	mem_cgroup_put(request.memcg);
++
++	spin_lock_irqsave(&request_lock, flags);
++	request.memcg = NULL;
++	WRITE_ONCE(pending, false);
++	spin_unlock_irqrestore(&request_lock, flags);
++}
++
++/* Avoid the highest-frequency cluster when lower-frequency CPUs exist. */
++static bool set_slabd_affinity(void)
++{
++	cpumask_t fastest, allowed;
++	struct cpufreq_policy *policy;
++	unsigned int cpu, peak = 0;
++
++	cpumask_clear(&fastest);
++	for_each_online_cpu(cpu) {
++		policy = cpufreq_cpu_get(cpu);
++		if (!policy)
++			continue;
++		if (policy->cpuinfo.max_freq > peak) {
++			peak = policy->cpuinfo.max_freq;
++			cpumask_copy(&fastest, policy->related_cpus);
++		} else if (policy->cpuinfo.max_freq == peak) {
++			cpumask_or(&fastest, &fastest, policy->related_cpus);
++		}
++		cpufreq_cpu_put(policy);
++	}
++	if (!peak || !cpumask_andnot(&allowed, cpu_online_mask, &fastest))
++		return false;
++	return !set_cpus_allowed_ptr(current, &allowed);
++}
++
++static int kshrink_slabd_func(void *unused)
++{
++	bool bound = false;
++
++	set_freezable();
++	complete(&worker_ready);
++	for (;;) {
++		wait_event_freezable(work_wait,
++				     kthread_should_stop() || smp_load_acquire(&pending));
++		/* Unregistration has quiesced producers before kthread_stop(). */
++		if (kthread_should_stop() && !smp_load_acquire(&pending))
++			break;
++		if (!smp_load_acquire(&pending))
++			continue;
++		if (!bound)
++			bound = set_slabd_affinity();
++		reclaim_request();
++	}
++	return 0;
++}
++
++static int __init shrink_async_init(void)
++{
++	int ret;
++
++	last_dispatch = jiffies - HZ;
++	worker = kthread_run(kshrink_slabd_func, NULL, "kshrink_slabd");
++	if (IS_ERR(worker))
++		return PTR_ERR(worker);
++	/* A new thread stopped before its first schedule cannot drain work. */
++	wait_for_completion(&worker_ready);
++	ret = register_trace_android_vh_shrink_slab_bypass(should_shrink_async, NULL);
++	if (ret)
++		kthread_stop(worker);
++	return ret;
++}
++
++static void __exit shrink_async_exit(void)
++{
++	unregister_trace_android_vh_shrink_slab_bypass(should_shrink_async, NULL);
++	tracepoint_synchronize_unregister();
++	kthread_stop(worker);
++}
++
++module_init(shrink_async_init);
++module_exit(shrink_async_exit);
++MODULE_DESCRIPTION("Onyx asynchronous slab reclaim");
++MODULE_LICENSE("GPL v2");
+diff --git a/Kconfig b/Kconfig
+--- a/Kconfig
++++ b/Kconfig
+@@ -1636,3 +1636,12 @@
+ 	help
+ 	  Collect F2FS, filemap, block, UFS and task I/O statistics on demand.
+ 	  Userspace controls collection through /proc/io_monitor.
++
++config ONYX_KSHRINK_SLABD
++	tristate "Onyx asynchronous slab reclaim"
++	depends on ARM64 && SMP && MEMCG && CPU_FREQ && FREEZER
++	depends on TRACEPOINTS && ANDROID_VENDOR_HOOKS
++	default m
++	help
++	  Defer eligible slab reclaim to a single freezable worker.
++	  Keep synchronous reclaim available under memory pressure.
+diff --git a/platform_defconfig b/platform_defconfig
+--- a/platform_defconfig
++++ b/platform_defconfig
+@@ -495,3 +495,4 @@
+ # Native external USB wireless drivers; retain provider options above.
+ CONFIG_ONYX_HARDWAREINFO=m
+ CONFIG_ONYX_IO_MONITOR=m
++CONFIG_ONYX_KSHRINK_SLABD=m
