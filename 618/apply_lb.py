@@ -8,7 +8,7 @@ import subprocess
 from apply_fs19xx import digest, json_bytes
 
 PATCH = Path(__file__).with_name('onyx-618-xmiport36-lb.patch')
-PATCH_SHA256 = '9faae3cfa2c145a9d03f10586cc344a5a8fda28f30ea6ef82fc38501c5645c10'
+PATCH_SHA256 = 'f5e47427f4fd86d83c834e6524623ba395d0adccc9070d93d48980b0da21cbe6'
 REPLAY = 'patches/9007-xmiport36-lb.patch'
 SOURCES = (
     'drivers/xiaomi/lb/lb.h',

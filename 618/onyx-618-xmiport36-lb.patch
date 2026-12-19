@@ -1,11 +1,8 @@
 diff --git a/Kconfig b/Kconfig
-index c56915a44badfb32e6c1d416afaee05d13d4771d..9cec7edb2d7fa61594394c05a4ae6f05fc0d3b7a 100644
+index c56915a..9cec7ed 100644
 --- a/Kconfig
 +++ b/Kconfig
-@@ -1646,3 +1646,10 @@ config ONYX_KSHRINK_SLABD
- 	  Defer eligible slab reclaim to a single freezable worker.
- 	  Keep synchronous reclaim available under memory pressure.
- 
+@@ -1648,0 +1649,7 @@ config ONYX_KSHRINK_SLABD
 +config MI_LB
 +	tristate "Xiaomi launch booster"
 +	depends on ANDROID_VENDOR_HOOKS && MMU
@@ -3059,11 +3056,8 @@ index 0000000000000000000000000000000000000000..5bb6e9fbcdacd17c1272a761365c3815
 +void mi_lb_page_collect_on_readfile(void *data, struct file *file, loff_t pos, size_t size);
 +void mi_lb_page_collect_on_pagefault(void *data, struct file *file, pgoff_t orig_start_pgoff, pgoff_t last_pgoff, vm_fault_t ret);
 diff --git a/platform_defconfig b/platform_defconfig
-index d5faf67340da1ce76f28612709619261bd081d88..e5d258f6fc8850aaa125d6401275a79d4131c87e 100644
+index d5faf67..e5d258f 100644
 --- a/platform_defconfig
 +++ b/platform_defconfig
-@@ -496,3 +496,4 @@ CONFIG_ONYX_MTDOOPS=m
- CONFIG_ONYX_HARDWAREINFO=m
- CONFIG_ONYX_IO_MONITOR=m
- CONFIG_ONYX_KSHRINK_SLABD=m
+@@ -498,0 +499 @@ CONFIG_ONYX_KSHRINK_SLABD=m
 +CONFIG_MI_LB=m
