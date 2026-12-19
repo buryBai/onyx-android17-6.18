@@ -13,6 +13,45 @@ from apply_kshrink_slabd import apply_kshrink_slabd
 from apply_lb import apply_lb, verify_lb
 
 
+COMPACT_SNAPSHOT_FUNCTION = '''def snapshot(workspace, write=False):
+    port = ROOT / 'port'
+    pins = json.loads((port / 'sources.json').read_text())
+    common = workspace / 'common'
+    revision = subprocess.check_output(['git', '-C', str(common), 'rev-parse', 'HEAD'], text=True).strip()
+    if revision != pins['common']['revision']:
+        raise ValueError('GKI snapshot input does not match the pinned upstream revision')
+    if write:
+        raise ValueError('compact snapshot mode does not support --write')
+    sys.path.insert(0, str(port))
+    from common_fixes import applied
+    with tempfile.TemporaryDirectory(prefix='konoha-gki-snapshot-') as temporary:
+        root = Path(temporary)
+        tree = common
+        with ExitStack() as stack:
+            stack.enter_context(applied(tree, root / 'patch-receipt'))
+            if (port / 'features/manifest.json').is_file():
+                import features
+                stack.enter_context(features.applied(tree, root / 'feature-receipt'))
+            source = hashes(tree)
+            destination = ROOT / 'common'
+            manifest = port / 'common-source-hashes.json'
+            expected = json.loads(manifest.read_text())
+            if source != expected or hashes(destination) != expected:
+                raise ValueError('GKI snapshot differs from exact upstream/required-patch replay')
+    return {'gki_files_verified': len(source), 'upstream_revision': revision}
+'''
+
+
+def compact_snapshot_common(source):
+    """Avoid a second full common-tree extraction on the hosted runner."""
+    path = source / 'port/rom/snapshot_common.py'
+    original = path.read_text()
+    start = original.index('def snapshot(workspace, write=False):')
+    end = original.index("\n\nif __name__ == '__main__':", start)
+    path.write_text(original[:start] + COMPACT_SNAPSHOT_FUNCTION + original[end:])
+    return path, original
+
+
 def stage_prior_overlays(source):
     """Replay the reviewed overlay chain without starting an intermediate build."""
     readahead = Path(__file__).with_name('build-onyx-618-xmiport36-readahead.py')
@@ -37,11 +76,15 @@ def main():
     source = args.source.resolve()
     stage_prior_overlays(source)
     apply_lb(source)
-    subprocess.run([
-        sys.executable, str(source / 'port/rom/build.py'), '--source', str(source),
-        '--workspace', str(args.workspace.resolve()), '--output', str(args.output.resolve()),
-        '--variant', 'balanced', '--jobs', str(args.jobs), '--memory-mb', str(args.memory_mb),
-    ], check=True)
+    snapshot_path, snapshot_original = compact_snapshot_common(source)
+    try:
+        subprocess.run([
+            sys.executable, str(source / 'port/rom/build.py'), '--source', str(source),
+            '--workspace', str(args.workspace.resolve()), '--output', str(args.output.resolve()),
+            '--variant', 'balanced', '--jobs', str(args.jobs), '--memory-mb', str(args.memory_mb),
+        ], check=True)
+    finally:
+        snapshot_path.write_text(snapshot_original)
     verify_lb(source, args.output.resolve())
 
 
