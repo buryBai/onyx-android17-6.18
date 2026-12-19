@@ -37,7 +37,25 @@ COMPACT_SNAPSHOT_FUNCTION = '''def snapshot(workspace, write=False):
             destination = ROOT / 'common'
             manifest = port / 'common-source-hashes.json'
             expected = json.loads(manifest.read_text())
-            if source != expected or hashes(destination) != expected:
+            actual_destination = hashes(destination)
+            if source != expected or actual_destination != expected:
+                def differences(actual):
+                    names = sorted(set(actual) | set(expected))
+                    return [
+                        {
+                            'path': name,
+                            'actual': actual.get(name),
+                            'expected': expected.get(name),
+                        }
+                        for name in names if actual.get(name) != expected.get(name)
+                    ][:80]
+                print(json.dumps({
+                    'workspace_count': len(source),
+                    'destination_count': len(actual_destination),
+                    'expected_count': len(expected),
+                    'workspace_differences': differences(source),
+                    'destination_differences': differences(actual_destination),
+                }, indent=2, sort_keys=True), file=sys.stderr)
                 raise ValueError('GKI snapshot differs from exact upstream/required-patch replay')
     return {'gki_files_verified': len(source), 'upstream_revision': revision}
 '''
