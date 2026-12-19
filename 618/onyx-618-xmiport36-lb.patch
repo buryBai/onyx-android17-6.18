@@ -12,7 +12,7 @@ index c56915a..9cec7ed 100644
 +
 diff --git a/drivers/xiaomi/lb/lb.h b/drivers/xiaomi/lb/lb.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..cb1d20a5fbd5197187b3cc6fc0c281240eaa2cdc
+index 0000000000000000000000000000000000000000..218ba165043bfd5042d69a2a673bae0a0ecbf90f
 --- /dev/null
 +++ b/drivers/xiaomi/lb/lb.h
 @@ -0,0 +1,446 @@
@@ -455,7 +455,7 @@ index 0000000000000000000000000000000000000000..cb1d20a5fbd5197187b3cc6fc0c28124
 +int lb_hot_init(void);
 +void lb_hot_exit(void);
 +void mi_lb_page_collect_on_readfile(void *data, struct file *file, loff_t pos, size_t size);
-+void mi_lb_page_collect_on_pagefault(void *data, struct file *file, pgoff_t orig_start_pgoff, pgoff_t last_pgoff, vm_fault_t ret);
++void mi_lb_page_collect_on_pagefault(void *data, struct file *file, pgoff_t orig_start_pgoff, pgoff_t first_pgoff, pgoff_t last_pgoff, vm_fault_t ret);
 +void adjust_readahead(void *data, struct readahead_control *ractl, unsigned long *max_page);
 +void adjust_readaround(void *data, unsigned int ra_pages, pgoff_t pgoff, pgoff_t *start, unsigned int *size, unsigned int *async_size);
 +void mi_lb_skip_async_mmap_readahead(void *data, struct vm_fault *vmf, struct folio *folio, bool *skip);
@@ -464,7 +464,7 @@ index 0000000000000000000000000000000000000000..cb1d20a5fbd5197187b3cc6fc0c28124
 +#endif
 diff --git a/drivers/xiaomi/lb/lb_cold.c b/drivers/xiaomi/lb/lb_cold.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..894c80dfc7ebb1cb455f494dba67116b73425d2c
+index 0000000000000000000000000000000000000000..b5ad912607423f8b31ff058d9df986e407f1632b
 --- /dev/null
 +++ b/drivers/xiaomi/lb/lb_cold.c
 @@ -0,0 +1,1400 @@
@@ -564,7 +564,7 @@ index 0000000000000000000000000000000000000000..894c80dfc7ebb1cb455f494dba67116b
 +		mi_lb_pagecache_collect(file, pos >> PAGE_SHIFT, (size + 0xfff) >> 12, false);
 +}
 +
-+void mi_lb_page_collect_on_pagefault(void *data, struct file *file, pgoff_t orig_start_pgoff, pgoff_t last_pgoff, vm_fault_t ret)
++void mi_lb_page_collect_on_pagefault(void *data, struct file *file, pgoff_t orig_start_pgoff, pgoff_t first_pgoff, pgoff_t last_pgoff, vm_fault_t ret)
 +{
 +	if (last_pgoff != orig_start_pgoff)
 +		mi_lb_pagecache_collect(file, orig_start_pgoff, last_pgoff - orig_start_pgoff + 1, true);
@@ -2924,7 +2924,7 @@ index 0000000000000000000000000000000000000000..7658dabfea9ee040c0e4a670db91da22
 +/* @@END@@ */
 diff --git a/drivers/xiaomi/lb/lb_pkg.c b/drivers/xiaomi/lb/lb_pkg.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..5bb6e9fbcdacd17c1272a761365c3815f4529833
+index 0000000000000000000000000000000000000000..45c5b4cb4c155ece27f762d60107e193605cc6b0
 --- /dev/null
 +++ b/drivers/xiaomi/lb/lb_pkg.c
 @@ -0,0 +1,133 @@
@@ -3060,7 +3060,7 @@ index 0000000000000000000000000000000000000000..5bb6e9fbcdacd17c1272a761365c3815
 +}
 +
 +void mi_lb_page_collect_on_readfile(void *data, struct file *file, loff_t pos, size_t size);
-+void mi_lb_page_collect_on_pagefault(void *data, struct file *file, pgoff_t orig_start_pgoff, pgoff_t last_pgoff, vm_fault_t ret);
++void mi_lb_page_collect_on_pagefault(void *data, struct file *file, pgoff_t orig_start_pgoff, pgoff_t first_pgoff, pgoff_t last_pgoff, vm_fault_t ret);
 diff --git a/platform_defconfig b/platform_defconfig
 index d5faf67..e5d258f 100644
 --- a/platform_defconfig
