@@ -42,6 +42,22 @@ POLICY = {
 }
 
 
+def replay_patch(patch):
+    """Keep only source additions in the replay stream.
+
+    Kconfig and platform_defconfig are tracked as local generated inputs. If
+    they remain in a replay patch, the source importer treats them as external
+    source preimages and rejects the provenance.
+    """
+    sections = []
+    for section in patch.split(b'diff --git ')[1:]:
+        header = section.split(b'\n', 1)[0]
+        if header in (b'a/Kconfig b/Kconfig', b'a/platform_defconfig b/platform_defconfig'):
+            continue
+        sections.append(b'diff --git ' + section)
+    return b''.join(sections)
+
+
 def apply_lb(source):
     source = Path(source).resolve()
     port, modules = source / 'port', source / 'modules'
@@ -100,7 +116,7 @@ def apply_lb(source):
     policy['groups'].append(POLICY)
     policy_path.write_bytes(json_bytes(policy))
     loading['load_policy'](policy_path)
-    replay.write_bytes(patch)
+    replay.write_bytes(replay_patch(patch))
     catalog['check_generated'](port, data)
     return data
 
