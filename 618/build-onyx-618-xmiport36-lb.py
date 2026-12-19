@@ -15,8 +15,11 @@ from apply_lb import apply_lb, verify_lb
 
 def stage_prior_overlays(source):
     """Replay the reviewed overlay chain without starting an intermediate build."""
+    readahead = Path(__file__).with_name('build-onyx-618-xmiport36-readahead.py')
+    subprocess.run([sys.executable, str(readahead), str(source)], check=True)
     msc = runpy.run_path(str(Path(__file__).with_name('build-onyx-618-xmiport36-msc06a.py')))
     msc['stage'](source)
+    msc['apply_msc06a'](source, '6b85da9febaabb17d54b8767a0029086729af10532b8f29d426f1a6a75c87717')
     apply_hangdetect(source)
     apply_hardwareinfo(source)
     apply_io_monitor(source)
