@@ -1,0 +1,3062 @@
+diff --git a/Kconfig b/Kconfig
+index c56915a..9cec7ed 100644
+--- a/Kconfig
++++ b/Kconfig
+@@ -1648,0 +1649,7 @@ config ONYX_KSHRINK_SLABD
++config MI_LB
++	tristate "Xiaomi launch booster"
++	depends on ANDROID_VENDOR_HOOKS && MMU
++	default m
++	help
++	  Xiaomi launch booster page-cache and PTE pre-read support.
++
+diff --git a/drivers/xiaomi/lb/lb.h b/drivers/xiaomi/lb/lb.h
+new file mode 100644
+index 0000000..2a43d91
+--- /dev/null
++++ b/drivers/xiaomi/lb/lb.h
+@@ -0,0 +1,443 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* Reconstructed from the stock lb.ko (Xiaomi 15 "dada", "iorap"/launch booster) by reverse engineering; not original source. */
++#ifndef LB_H
++#define LB_H
++
++#include <linux/module.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/fs.h>
++#include <linux/file.h>
++#include <linux/mm.h>
++#include <linux/mmap_lock.h>
++#include <linux/pagewalk.h>
++#include <linux/pid.h>
++#include <linux/sched/mm.h>
++#include <linux/sched/signal.h>
++#include <linux/sched/task.h>
++#include <linux/kthread.h>
++#include <linux/uaccess.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/list.h>
++#include <linux/xarray.h>
++#include <linux/swap.h>
++#include <linux/rcupdate.h>
++#include <linux/ktime.h>
++#include <linux/jiffies.h>
++#include <linux/bitmap.h>
++#include <linux/string.h>
++#include <linux/device.h>
++#include <linux/cdev.h>
++#include <linux/vmalloc.h>
++#include <linux/mutex.h>
++#include <linux/wait.h>
++#include <linux/workqueue.h>
++#include <linux/atomic.h>
++#include <linux/mman.h>
++#include <linux/fadvise.h>
++#include <trace/hooks/vendor_hooks.h>
++#include <trace/hooks/mm.h>
++#include <trace/hooks/sched.h>
++#include <linux/list_sort.h>
++#include <linux/cgroup.h>
++#include <linux/kernfs.h>
++#include <linux/pagemap.h>
++#include <linux/dcache.h>
++#include <linux/path.h>
++
++
++/* the stock (LTO) link merges every zero-size lock key into one .bss address: emulate with shared sections */
++#define LB_KEY_A	__attribute__((section(".bss.lb_keys_a")))
++#define LB_KEY_B	__attribute__((section(".bss.lb_keys_b")))
++#undef mutex_init
++#undef init_waitqueue_head
++#define mutex_init(mutex) do {							static struct lock_class_key __key LB_KEY_A;				__mutex_init((mutex), #mutex, &__key);				} while (0)
++#define mutex_init_b(mutex) do {						static struct lock_class_key __key LB_KEY_B;				__mutex_init((mutex), #mutex, &__key);				} while (0)
++#define init_waitqueue_head(wq_head) do {					static struct lock_class_key __key LB_KEY_A;				__init_waitqueue_head((wq_head), #wq_head, &__key);		} while (0)
++
++/* ---- logging ---- */
++#define LB_E(line, fmt, ...) do { if (g_lb_msg_level >= 0) printk(KERN_NOTICE "[LB E]:%s %d: " fmt, __func__, line, ##__VA_ARGS__); } while (0)
++#define LB_D(line, fmt, ...) do { if (g_lb_msg_level >= 3) printk(KERN_NOTICE "[LB D]:%s %d: " fmt, __func__, line, ##__VA_ARGS__); } while (0)
++#define LB_I(line, fmt, ...) do { if (g_lb_msg_level >= 2) printk(KERN_NOTICE "[LB I]:%s %d: " fmt, __func__, line, ##__VA_ARGS__); } while (0)
++
++/* ---- ABI structs (user visible) ---- */
++struct lb_owner {
++	unsigned int uid;
++	int pid;
++	char package_name[256];
++};
++
++/* the ioctl argument: a mode byte (is_real_timing) in front of the owner */
++struct cmd_app_info {
++	bool is_real_timing;
++	struct lb_owner owner;
++};
++
++enum APP_LAUNCH_CMD {
++	APP_LAUNCH_NONE = 0,
++	APP_COLLECT_START,
++	APP_PREREAD_START,
++	APP_LAUNCH_FINISH,
++	APP_LAUNCH_ABORT,
++	APP_LAUNCH_MAX,
++};
++
++struct lb_file_sequential_file_info {
++	struct timespec64 mtime;
++	unsigned long ino;
++	loff_t nr_pages;
++	char path[256];
++	unsigned int bitmap_longs;
++	unsigned long bitmaps[];
++};
++
++struct lb_file_sequential_preread_info {
++	unsigned int file_num;
++	struct lb_file_sequential_file_info file_infos[0];
++};
++
++struct real_timing_readahead_range {
++	unsigned short file_index;
++	unsigned int start;
++	unsigned int end;
++};
++
++struct lb_real_timing_preread_info {
++	unsigned int file_nums;
++	unsigned int paths_buffer_size;
++	unsigned int i_mtimes_buffer_size;
++	unsigned int range_nums;
++	unsigned int ranges_buffer_size;
++};
++
++struct lb_app_preread_info {
++	struct cmd_app_info app_info;
++	size_t preread_info_buf_size;
++	union {
++		struct lb_file_sequential_preread_info file_sequential;
++		struct lb_real_timing_preread_info real_timing;
++	} __attribute__((aligned(8)));
++};
++
++struct lb_app_preread_info_size {
++	struct cmd_app_info app_info;
++	size_t info_size;
++};
++
++/* ---- internal structs ---- */
++struct real_timing_file_info {
++	unsigned int file_nums;
++	unsigned int i_mtime_buffer_size;
++	unsigned int paths_buffer_size;
++	unsigned int *i_mtime_buffer;
++	char *file_paths;
++};
++
++struct reclaimed_file {
++	unsigned int bitmap_longs;
++	unsigned long *bitmaps;
++};
++
++struct package_info {
++	struct list_head app_list;
++	union {
++		struct {
++			struct list_head file_infos;
++			unsigned int file_num;
++		};
++		struct {
++			struct real_timing_file_info file_info;
++			unsigned int range_nums;
++			unsigned int ranges_buffer_size;
++			struct real_timing_readahead_range *ranges;
++			struct reclaimed_file reclaimed_files[3];
++		};
++	};
++	struct lb_owner owner;
++	unsigned int mm_size;
++	bool is_cleared;
++	bool is_real_timing;
++	bool is_file_page_reclaimed;
++	atomic_t refcount;
++};
++
++struct file_info {
++	struct list_head list;
++	int ref;
++	unsigned long ino;
++	unsigned int dev;
++	char *path;
++	struct timespec64 mtime;
++	unsigned long collect_num;
++	loff_t nr_pages;
++	bool is_moved;
++	bool is_collected;
++	unsigned int mm_size;
++	unsigned int bitmap_longs;
++	unsigned long *bitmaps;
++};
++
++struct real_timing_file_node {
++	struct list_head file_head;
++	bool is_dex_file;
++	unsigned int i_mtime;
++	unsigned long ino;
++	unsigned int dev;
++	unsigned int path_len;
++	char *path;
++};
++
++struct real_timing_range_node {
++	struct list_head list;
++	struct list_head all_list;
++	unsigned short seq;
++	bool valid;
++	unsigned short file_index;
++	unsigned int start;
++	unsigned int end;
++};
++
++struct lb_file_key {
++	unsigned long ino;
++	unsigned int dev;
++	struct file *file;
++};
++
++struct collect_info {
++	struct file *file;
++	unsigned long index;
++	unsigned int nr;
++};
++
++struct lb_manager {
++	spinlock_t lock;
++	struct mutex file_sequential_list_lock;
++	struct mutex real_timing_list_lock;
++	struct task_struct *compiler_thread;
++	char path_buf[4096];
++	struct list_head file_sequential_list;
++	struct list_head real_timing_list;
++	struct lb_file_key files[2048];
++	unsigned short nr_files;
++	struct collect_info *records;
++	unsigned int nr_records;
++	struct collect_info *extra_records;
++	unsigned int nr_extra_records;
++	wait_queue_head_t compiler_wait;
++	struct mutex compiler_lock;
++	struct mutex clear_lock;
++	struct delayed_work compiler_work;
++	unsigned long total_memory;
++	unsigned long last_jiffies;
++	unsigned char nr_real_timing_apps;
++	unsigned char nr_file_sequential_apps;
++};
++
++struct pte_segment {
++	unsigned long pagemap[8];
++};
++
++struct lb_hot_stat {
++	s64 max_swapin_time;
++	char longest_app[256];
++	s64 min_swapin_time;
++	char shortest_app[256];
++	atomic64_t total_rlock_time;
++	atomic64_t total_swapin_time;
++	atomic64_t total_fadvise_time;
++	atomic64_t total_preread_time;
++	atomic64_t total_swapin_count;
++	atomic64_t interrupt_count[3];
++};
++
++struct lb_hot_mps {
++	spinlock_t lock;
++	unsigned int nr_mps_recs;
++	unsigned int max_records;
++	unsigned int mps_flags;
++	struct kmem_cache *seg_cachep;
++	struct list_head rec_list;
++	struct xarray rec_tree;
++	atomic_t nr_alloc_segs;
++	atomic_t nr_alloc_mps_recs;
++	unsigned int nr_snapshot;
++	unsigned int nr_prepage;
++	unsigned int nr_start_fra;
++	unsigned int nr_error;
++	u64 total_anon;
++	u64 total_pre_anon;
++	u64 total_file;
++	u64 total_pre_file;
++	char pad70[128];
++	struct lb_hot_stat stat;
++};
++
++struct mps_rec {
++	unsigned int tgid;
++	unsigned int uid;
++	struct mm_struct *mm;
++	struct xarray seg_tree[2];
++	struct rcu_head rcu;
++	struct mutex rec_lock;
++	struct pte_segment *cur_seg;
++	unsigned long cur_idx;
++	unsigned int cur_type;
++	atomic_t refcount;
++	struct lb_hot_mps *hot;
++	struct list_head list;
++	unsigned long last_jiffies;
++	unsigned int nr_segs;
++	unsigned int snap_anon;
++	unsigned int snap_file;
++	unsigned int f_b4;
++	unsigned int f_b8;
++	unsigned int f_bc;
++	unsigned int f_c0;
++	unsigned int pre_anon;
++	unsigned int pre_file;
++	char padcc[0xd8 - 0xcc];
++	unsigned int f_d8;
++	unsigned int f_dc;
++	int interrupted;
++	char pade4[4];
++	s64 rlock_start;
++	s64 rlock_total;
++	s64 swapin_start;
++	s64 swapin_total;
++	s64 fadvise_start;
++	s64 fadvise_total;
++	s64 total_start;
++	s64 total_time;
++};
++
++#define MPS_ASSERT(s, m, o) _Static_assert(offsetof(s, m) == (o), #s "." #m)
++MPS_ASSERT(struct package_info, owner, 0x70);
++MPS_ASSERT(struct package_info, file_num, 0x20);
++MPS_ASSERT(struct package_info, file_info.i_mtime_buffer, 0x20);
++MPS_ASSERT(struct package_info, file_info.file_paths, 0x28);
++MPS_ASSERT(struct package_info, range_nums, 0x30);
++MPS_ASSERT(struct package_info, ranges, 0x38);
++MPS_ASSERT(struct package_info, reclaimed_files, 0x40);
++MPS_ASSERT(struct package_info, mm_size, 0x178);
++MPS_ASSERT(struct package_info, is_cleared, 0x17c);
++MPS_ASSERT(struct package_info, is_file_page_reclaimed, 0x17e);
++MPS_ASSERT(struct package_info, refcount, 0x180);
++_Static_assert(sizeof(struct package_info) == 0x188, "package_info size");
++MPS_ASSERT(struct file_info, ino, 0x18);
++MPS_ASSERT(struct file_info, path, 0x28);
++MPS_ASSERT(struct file_info, mtime, 0x30);
++MPS_ASSERT(struct file_info, nr_pages, 0x48);
++MPS_ASSERT(struct file_info, is_moved, 0x50);
++MPS_ASSERT(struct file_info, bitmap_longs, 0x58);
++MPS_ASSERT(struct file_info, bitmaps, 0x60);
++_Static_assert(sizeof(struct file_info) == 0x68, "file_info size");
++_Static_assert(sizeof(struct real_timing_file_node) == 0x30, "file_node size");
++_Static_assert(sizeof(struct real_timing_range_node) == 0x30, "range_node size");
++_Static_assert(sizeof(struct lb_app_preread_info) == 0x130, "preread_info size");
++_Static_assert(sizeof(struct cmd_app_info) == 0x10c, "cmd_app_info size");
++MPS_ASSERT(struct lb_manager, file_sequential_list_lock, 8);
++MPS_ASSERT(struct lb_manager, real_timing_list_lock, 0x38);
++MPS_ASSERT(struct lb_manager, compiler_thread, 0x68);
++MPS_ASSERT(struct lb_manager, path_buf, 0x70);
++MPS_ASSERT(struct lb_manager, file_sequential_list, 0x1070);
++MPS_ASSERT(struct lb_manager, real_timing_list, 0x1080);
++MPS_ASSERT(struct lb_manager, files, 0x1090);
++MPS_ASSERT(struct lb_manager, nr_files, 0xd090);
++MPS_ASSERT(struct lb_manager, records, 0xd098);
++MPS_ASSERT(struct lb_manager, nr_records, 0xd0a0);
++MPS_ASSERT(struct lb_manager, extra_records, 0xd0a8);
++MPS_ASSERT(struct lb_manager, nr_extra_records, 0xd0b0);
++MPS_ASSERT(struct lb_manager, compiler_wait, 0xd0b8);
++MPS_ASSERT(struct lb_manager, compiler_lock, 0xd0d0);
++MPS_ASSERT(struct lb_manager, clear_lock, 0xd100);
++MPS_ASSERT(struct lb_manager, compiler_work, 0xd130);
++MPS_ASSERT(struct lb_manager, compiler_work.timer, 0xd160);
++MPS_ASSERT(struct lb_manager, total_memory, 0xd1b8);
++MPS_ASSERT(struct lb_manager, nr_real_timing_apps, 0xd1c8);
++_Static_assert(sizeof(struct lb_manager) == 0xd1d0, "manager size");
++MPS_ASSERT(struct lb_hot_mps, seg_cachep, 0x10);
++MPS_ASSERT(struct lb_hot_mps, rec_list, 0x18);
++MPS_ASSERT(struct lb_hot_mps, rec_tree, 0x28);
++MPS_ASSERT(struct lb_hot_mps, nr_alloc_segs, 0x38);
++MPS_ASSERT(struct lb_hot_mps, total_anon, 0x50);
++MPS_ASSERT(struct lb_hot_mps, stat, 0xf0);
++MPS_ASSERT(struct lb_hot_mps, stat.min_swapin_time, 0x1f8);
++MPS_ASSERT(struct lb_hot_mps, stat.total_rlock_time, 0x300);
++_Static_assert(sizeof(struct lb_hot_mps) == 0x340, "hot_mps size");
++MPS_ASSERT(struct mps_rec, mm, 8);
++MPS_ASSERT(struct mps_rec, seg_tree, 0x10);
++MPS_ASSERT(struct mps_rec, rcu, 0x30);
++MPS_ASSERT(struct mps_rec, rec_lock, 0x40);
++MPS_ASSERT(struct mps_rec, cur_seg, 0x70);
++MPS_ASSERT(struct mps_rec, refcount, 0x84);
++MPS_ASSERT(struct mps_rec, hot, 0x88);
++MPS_ASSERT(struct mps_rec, list, 0x90);
++MPS_ASSERT(struct mps_rec, last_jiffies, 0xa0);
++MPS_ASSERT(struct mps_rec, nr_segs, 0xa8);
++MPS_ASSERT(struct mps_rec, snap_anon, 0xac);
++MPS_ASSERT(struct mps_rec, pre_anon, 0xc4);
++MPS_ASSERT(struct mps_rec, f_d8, 0xd8);
++MPS_ASSERT(struct mps_rec, interrupted, 0xe0);
++MPS_ASSERT(struct mps_rec, total_time, 0x120);
++_Static_assert(sizeof(struct mps_rec) == 0x128, "mps_rec size");
++
++
++/* ---- globals shared between the translation units ---- */
++extern int g_lb_msg_level;
++extern bool g_only_collect;
++extern bool g_atrace_enable;
++extern bool g_collect_specify_filetype;
++extern bool g_collect_pinfile;
++extern bool g_debug_verbose;
++extern bool g_rlock_expire_interruput_enable;
++extern bool g_swapin_expire_interruput_enable;
++extern unsigned long long g_rlock_acquire_threshold;
++extern unsigned long long g_swapin_total_time_threshold;
++extern bool g_pte_mark_file_anon_enable;
++extern bool g_pte_fadvise_enable;
++extern bool g_pte_anon_swapin_enable;
++extern unsigned int g_pte_max_active_apps;
++extern unsigned int g_max_pte_segment_count;
++extern bool g_file_page_reclaim_supported;
++extern bool g_real_timing_supported;
++extern unsigned int g_max_gap_range;
++extern unsigned int g_max_merge_range;
++extern unsigned int g_max_real_timing_apps;
++extern unsigned int g_max_file_sequential_apps;
++extern bool g_skip_background_readahead_enable;
++extern bool g_background_faultaround_disable;
++extern struct lb_manager *g_manager;
++extern struct lb_owner debug_owner;
++extern atomic_t collecting_;
++extern struct lb_hot_mps g_hot_mps;
++
++bool package_info_do_destroy(struct package_info *package);
++bool package_info_put(struct package_info *package);
++bool mi_lb_is_in_package_list(struct package_info *package);
++int mi_lb_add_package_info(struct package_info *package);
++bool mi_lb_remove_package_info_from_list(struct package_info *package);
++struct package_info *mi_lb_get_package_info(struct cmd_app_info *app_info, bool move_to_head);
++struct package_info *mi_lb_get_oldest_package_info(bool is_real_timing);
++int mi_lb_dealwith_collect_cmd(enum APP_LAUNCH_CMD cmd, struct cmd_app_info *app_info);
++int mi_lb_dealwith_preread_size_cmd(struct lb_app_preread_info_size *app_preread_info_size);
++int mi_lb_dealwith_preread_info_cmd(struct lb_app_preread_info *app_preread_info);
++int mi_lb_dealwith_clear_cmd(struct cmd_app_info *app_info);
++int mi_lb_dealwith_pte_clean_cmd(struct lb_owner *owner);
++int mi_lb_dealwith_pte_snapshot_cmd(struct lb_owner *owner);
++int mi_lb_dealwith_pte_preread_cmd(struct lb_owner *owner);
++int mi_lb_dealwith_pte_interrupt_cmd(struct lb_owner *owner);
++int mi_lb_exit_manager(void);
++int mi_lb_init_manager(void);
++int mi_lb_dbg_init(void);
++int lb_hot_init(void);
++void lb_hot_exit(void);
++void mi_lb_page_collect_on_readfile(void *data, struct file *file, loff_t pos, size_t size);
++void mi_lb_page_collect_on_pagefault(void *data, struct file *file, pgoff_t orig_start_pgoff, pgoff_t last_pgoff, vm_fault_t ret);
++void adjust_readahead(void *data, struct readahead_control *ractl, unsigned long *max_page);
++void adjust_readaround(void *data, unsigned int ra_pages, pgoff_t pgoff, pgoff_t *start, unsigned int *size, unsigned int *async_size);
++void mi_lb_skip_async_mmap_readahead(void *data, struct vm_fault *vmf, struct folio *folio, bool *skip);
++void should_skip_fault_around(void *data, struct vm_fault *vmf, bool *should_around);
++
++#endif
+diff --git a/drivers/xiaomi/lb/lb_cold.c b/drivers/xiaomi/lb/lb_cold.c
+new file mode 100644
+index 0000000..7c03f73
+--- /dev/null
++++ b/drivers/xiaomi/lb/lb_cold.c
+@@ -0,0 +1,1400 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Reconstructed from the stock lb.ko (OS4) by reverse engineering; not original source. (cold start record/preread, real timing) */
++#include "lb.h"
++
++struct lb_manager *g_manager;
++atomic_t collecting_;
++
++static struct {
++	struct package_info *package;
++	unsigned int nr_pids;
++	bool by_tgid;
++	pid_t pids[5];
++} g_active_package;
++
++static inline bool lb_pid_collecting(pid_t pid)
++{
++	unsigned int i, nr = g_active_package.nr_pids;
++
++	for (i = 0; i < nr; i++)
++		if (g_active_package.pids[i] == pid)
++			break;
++	return i < nr;
++}
++
++static noinline void mi_lb_pagecache_collect(struct file *file, unsigned long index, unsigned int nr_pages, bool is_fault)
++{
++	struct lb_manager *mgr;
++	unsigned int nr;
++	unsigned int n;
++	struct file *cached;
++	unsigned long magic;
++
++	if (g_active_package.by_tgid) {
++		if (!g_active_package.package || !lb_pid_collecting(current->tgid))
++			return;
++	} else {
++		if (!g_active_package.package || !lb_pid_collecting(current->pid))
++			return;
++	}
++
++	if (!file->f_inode->i_sb)
++		return;
++	magic = file->f_inode->i_sb->s_magic;
++	if (magic != 0xef53 && magic != 0xf2f52010 && magic != 0xe0f5e1e2)
++		return;
++
++	mgr = g_manager;
++	if (time_after(jiffies, mgr->last_jiffies + 500))
++		return;
++
++	spin_lock(&g_manager->lock);
++	if (!g_active_package.package)
++		goto out;
++	nr = g_manager->nr_files;
++	cached = NULL;
++	for (n = 0; n < nr; n++) {
++		if (file->f_inode->i_sb->s_dev == g_manager->files[n].dev && file->f_inode->i_ino == g_manager->files[n].ino) {
++			cached = g_manager->files[n].file;
++			break;
++		}
++	}
++	if (n < 2048 && n == nr) {
++		cached = file;
++		get_file(file);
++		g_manager->files[n].file = file;
++		g_manager->files[n].dev = file->f_inode->i_sb->s_dev;
++		g_manager->files[n].ino = file->f_inode->i_ino;
++		g_manager->nr_files++;
++	}
++	if (n == 2048)
++		goto out;
++	if (g_manager->nr_records < 0xac00) {
++		struct collect_info *rec = &g_manager->records[g_manager->nr_records];
++
++		rec->file = cached;
++		rec->index = index;
++		rec->nr = nr_pages;
++		g_manager->nr_records++;
++	} else if (g_manager->extra_records && g_manager->nr_extra_records < 0x15800) {
++		struct collect_info *rec = &g_manager->extra_records[g_manager->nr_extra_records];
++
++		rec->file = cached;
++		rec->index = index;
++		rec->nr = nr_pages;
++		g_manager->nr_extra_records++;
++	}
++out:
++	spin_unlock(&g_manager->lock);
++}
++
++void mi_lb_page_collect_on_readfile(void *data, struct file *file, loff_t pos, size_t size)
++{
++	if (size)
++		mi_lb_pagecache_collect(file, pos >> PAGE_SHIFT, (size + 0xfff) >> 12, false);
++}
++
++void mi_lb_page_collect_on_pagefault(void *data, struct file *file, pgoff_t orig_start_pgoff, pgoff_t last_pgoff, vm_fault_t ret)
++{
++	if (last_pgoff != orig_start_pgoff)
++		mi_lb_pagecache_collect(file, orig_start_pgoff, last_pgoff - orig_start_pgoff + 1, true);
++}
++
++/* ---- vendor hooks: stop background tasks from reading ahead while an app launch is recorded ---- */
++static inline bool lb_task_is_background(struct task_struct *p)
++{
++	struct css_set *cset;
++	struct cgroup_subsys_state *css;
++	struct cgroup *cgrp;
++	struct kernfs_node *kn;
++
++	if (!p)
++		return false;
++	cset = READ_ONCE(p->cgroups);
++	css = cset->subsys[0];
++	if (!css)
++		return false;
++	cgrp = css->cgroup;
++	if (!cgrp)
++		return false;
++	kn = cgrp->kn;
++	if (!kn)
++		return false;
++	return !strncmp(kn->name, "background", 11);
++}
++
++static inline bool lb_skip_ra_task(void)
++{
++	struct task_struct *p = current;
++
++	if (!lb_task_is_background(p))
++		return false;
++	if (p->prio < MAX_RT_PRIO)
++		return false;
++	return !lb_pid_collecting(p->tgid);
++}
++
++void adjust_readahead(void *data, struct readahead_control *ractl, unsigned long *max_page)
++{
++	struct file_ra_state *ra;
++
++	if (!g_skip_background_readahead_enable || !g_active_package.package)
++		return;
++	ra = ractl->ra;
++	if (!lb_skip_ra_task())
++		return;
++	*max_page = min_t(long, *max_page, ra->ra_pages >> 1);
++}
++
++void adjust_readaround(void *data, unsigned int ra_pages, pgoff_t pgoff, pgoff_t *start, unsigned int *size, unsigned int *async_size)
++{
++	if (!g_skip_background_readahead_enable || !g_active_package.package)
++		return;
++	if (!lb_skip_ra_task())
++		return;
++	*start = max_t(long, pgoff - (ra_pages >> 2), 0);
++	*size = ra_pages >> 1;
++	*async_size = ra_pages >> 3;
++}
++
++void mi_lb_skip_async_mmap_readahead(void *data, struct vm_fault *vmf, struct folio *folio, bool *skip)
++{
++	if (!g_skip_background_readahead_enable || !g_active_package.package)
++		return;
++	if (!lb_skip_ra_task())
++		return;
++	*skip = true;
++}
++
++void should_skip_fault_around(void *data, struct vm_fault *vmf, bool *should_around)
++{
++	if (!g_background_faultaround_disable || !g_active_package.package)
++		return;
++	if (!lb_skip_ra_task())
++		return;
++	*should_around = false;
++}
++
++/* put every file reference taken by the collect hooks and reset the buffers */
++static inline void mi_lb_record_buf_clear(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < g_manager->nr_files; i++) {
++		if (g_manager->files[i].file) {
++			fput(g_manager->files[i].file);
++			g_manager->files[i].file = NULL;
++		}
++	}
++	g_manager->nr_files = 0;
++	g_manager->nr_records = 0;
++	if (g_manager->extra_records) {
++		kvfree(g_manager->extra_records);
++		g_manager->extra_records = NULL;
++		g_manager->nr_extra_records = 0;
++		g_manager->total_memory -= 0x204000;
++	}
++}
++
++static __always_inline void lb_pid_append(struct lb_owner *owner)
++{
++	if (g_active_package.package && g_active_package.nr_pids < 5) {
++		int *slot = &g_active_package.pids[g_active_package.nr_pids];
++
++		*slot = owner->pid;
++		g_active_package.nr_pids++;
++	}
++}
++
++/* ---- package creation ---- */
++static noinline struct package_info *real_timing_package_init(struct lb_owner *owner)
++{
++	struct package_info *package;
++
++	while (g_manager->nr_real_timing_apps >= g_max_real_timing_apps) {
++		struct package_info *oldest = mi_lb_get_oldest_package_info(true);
++
++		if (!oldest) {
++			LB_E(433, "no old package to free");
++			break;
++		}
++		package_info_put(oldest);
++	}
++	package = kzalloc(sizeof(*package), GFP_KERNEL);
++	if (!package) {
++		LB_E(440, "alloc package info fail");
++		return NULL;
++	}
++	package->mm_size = sizeof(*package);
++	package->is_cleared = false;
++	package->is_real_timing = true;
++	g_manager->total_memory += sizeof(*package);
++	memcpy(&package->owner, owner, sizeof(*owner));
++	return package;
++}
++
++static __always_inline struct package_info *file_sequential_package_init(struct lb_owner *owner)
++{
++	struct package_info *package;
++
++	while (g_manager->nr_file_sequential_apps >= g_max_file_sequential_apps) {
++		struct package_info *oldest = mi_lb_get_oldest_package_info(false);
++
++		if (!oldest) {
++			LB_E(461, "no old package to free");
++			break;
++		}
++		package_info_put(oldest);
++	}
++	package = kzalloc(sizeof(*package), GFP_KERNEL);
++	if (!package) {
++		LB_E(468, "alloc package info fail");
++		return NULL;
++	}
++	INIT_LIST_HEAD(&package->file_infos);
++	package->is_real_timing = false;
++	package->file_num = 0;
++	package->mm_size = sizeof(*package);
++	g_manager->total_memory += sizeof(*package);
++	package->is_cleared = false;
++	memcpy(&package->owner, owner, sizeof(*owner));
++	return package;
++}
++
++static inline int mb_lb_dealwith_collect_start(struct cmd_app_info *app_info)
++{
++	struct lb_owner *owner = &app_info->owner;
++	struct package_info *package;
++	struct lb_manager *mgr;
++	const char *name;
++
++	mi_lb_record_buf_clear();
++	package = mi_lb_get_package_info(app_info, true);
++	if (!package) {
++		if (app_info->is_real_timing)
++			package = real_timing_package_init(owner);
++		else
++			package = file_sequential_package_init(owner);
++		if (!package) {
++			LB_E(516, "alloc package info fail");
++			return -1;
++		}
++		atomic_inc(&package->refcount);
++	}
++	g_active_package.package = package;
++	g_active_package.by_tgid = false;
++	name = owner->package_name;
++	mgr = g_manager;
++	mgr->last_jiffies = jiffies;
++	if (!strcmp(name, "com.tencent.jkchess") || !strcmp(name, "com.tencent.KiHan") ||
++	    !strcmp(name, "com.tencent.tmgp.supercell.brawlstars") || !strcmp(name, "com.tencent.msgame")) {
++		if (!mgr->extra_records) {
++			mgr->extra_records = kvmalloc(0x204000, GFP_KERNEL);
++			mgr = g_manager;
++			if (mgr->extra_records) {
++				mgr->nr_extra_records = 0;
++				mgr->total_memory += 0x204000;
++			} else {
++				LB_E(536, "failed to pre-allocate extra 2MB buffer for %s", name);
++			}
++		}
++	}
++	queue_delayed_work(system_wq, &mgr->compiler_work, 500);
++	lb_pid_append(owner);
++	return 0;
++}
++
++static inline int mb_lb_dealwith_collect_finish(struct lb_owner *owner)
++{
++	struct package_info *package;
++
++	package = g_active_package.package;
++	if (!package) {
++		LB_E(346, "active package is NULL");
++		return 0;
++	}
++	if (package->owner.uid == owner->uid && !strcmp(package->owner.package_name, owner->package_name)) {
++		cancel_delayed_work_sync(&g_manager->compiler_work);
++		wake_up_all(&g_manager->compiler_wait);
++	} else {
++		LB_E(356, "finish collecting app[%s] != active app[%s]", package->owner.package_name, owner->package_name);
++	}
++	return 0;
++}
++
++noinline int mi_lb_dealwith_collect_cmd(enum APP_LAUNCH_CMD cmd, struct cmd_app_info *app_info)
++{
++	struct lb_owner *owner = &app_info->owner;
++	struct task_struct *task;
++
++	LB_D(553, "cmd: %d, readahead mode %d uid: %d, pid: %d, packagename: %s", cmd, app_info->is_real_timing,
++	     owner->uid, owner->pid, owner->package_name);
++	switch (cmd) {
++	case APP_COLLECT_START:
++		if (!atomic_add_unless(&collecting_, 1, 1)) {
++			if (g_active_package.package &&
++			    !strcmp(g_active_package.package->owner.package_name, owner->package_name) &&
++			    g_active_package.nr_pids < 5) {
++				int *slot = &g_active_package.pids[g_active_package.nr_pids];
++
++				*slot = owner->pid;
++				g_active_package.nr_pids++;
++			}
++			return 0;
++		}
++		task = get_pid_task(find_vpid(owner->pid), PIDTYPE_PID);
++		if (!task) {
++			LB_E(560, "get_pid_task fail");
++			goto fail;
++		}
++		if (!strcmp(task->comm, "RenderThread")) {
++			LB_E(565, "first launch process is %s, maybe timeout 2s", task->comm);
++			put_task_struct(task);
++			goto fail;
++		}
++		put_task_struct(task);
++		if (mb_lb_dealwith_collect_start(app_info)) {
++			LB_E(575, "launch app %s failed", owner->package_name);
++			goto fail;
++		}
++		break;
++	case APP_LAUNCH_FINISH:
++		if (!atomic_read(&collecting_)) {
++			LB_D(590, "finish: the app[%s] is not collecting", owner->package_name);
++			break;
++		}
++		mb_lb_dealwith_collect_finish(owner);
++		break;
++	default:
++		LB_E(594, "unknown cold start cmd is %u", cmd);
++		break;
++	}
++	return 0;
++fail:
++	atomic_set(&collecting_, 0);
++	return -1;
++}
++
++static void mi_lb_do_compile(struct work_struct *work)
++{
++	if (g_active_package.package)
++		LB_D(366, "timeout 2s, wake up all %s", g_active_package.package->owner.package_name);
++	wake_up_all(&g_manager->compiler_wait);
++}
++
++static int mi_lb_compiler_thread(void *data);
++
++noinline int mi_lb_init_manager(void)
++{
++	struct task_struct *t;
++	struct lb_manager *m;
++	struct collect_info *records;
++	int ret;
++
++	g_manager = kzalloc(sizeof(*g_manager), GFP_KERNEL);
++	if (!g_manager)
++		return -ENOMEM;
++	records = kvmalloc(0x102000, GFP_KERNEL);
++	m = g_manager;
++	m->records = records;
++	if (!records) {
++		ret = -ENOMEM;
++		goto free_mgr;
++	}
++	m->extra_records = NULL;
++	m->nr_extra_records = 0;
++	m->total_memory = sizeof(*g_manager) + 0x102000;
++	spin_lock_init(&m->lock);
++	mutex_init(&g_manager->compiler_lock);
++	mutex_init(&g_manager->clear_lock);
++	mutex_init(&g_manager->file_sequential_list_lock);
++	mutex_init(&g_manager->real_timing_list_lock);
++	INIT_LIST_HEAD(&g_manager->file_sequential_list);
++	INIT_LIST_HEAD(&g_manager->real_timing_list);
++	INIT_DELAYED_WORK(&g_manager->compiler_work, mi_lb_do_compile);
++	g_manager->nr_records = 0;
++	g_manager->nr_files = 0;
++	init_waitqueue_head(&g_manager->compiler_wait);
++	t = kthread_create(mi_lb_compiler_thread, g_manager, "lb:g_manager");
++	if (IS_ERR(t)) {
++		ret = PTR_ERR(t);
++		g_manager->compiler_thread = t;
++		LB_E(1247, "create compiler_thread fail, ret: %d", ret);
++		kvfree(g_manager->records);
++		goto free_mgr;
++	}
++	wake_up_process(t);
++	g_manager->compiler_thread = t;
++	memset(&g_active_package, 0, sizeof(g_active_package));
++	return 0;
++free_mgr:
++	if (g_manager)
++		kfree(g_manager);
++	g_manager = NULL;
++	return ret;
++}
++
++static const char * const file_type_list[] = { "so", "apk", "dex", "vdex", "odex", "art", "jar", NULL };
++
++/* the path of a file as the user space sees it: mount root prefix (unless /data or /media) + d_path */
++static noinline char *lb_file_path(struct file *file, char *buf)
++{
++	char mnt_path[32];
++	char path_buf[240];
++	char *mnt_root_path, *path;
++	unsigned int prefix_len = 0;
++	unsigned int len;
++
++	mnt_root_path = dentry_path_raw(file->f_path.mnt->mnt_root, mnt_path, sizeof(mnt_path));
++	if (!IS_ERR(mnt_root_path) && strncmp(mnt_root_path, "/data", 5) && strncmp(mnt_root_path, "/media", 6)) {
++		prefix_len = min_t(unsigned int, strlen(mnt_root_path), 4095);
++		memcpy(buf, mnt_root_path, prefix_len);
++	}
++	path = d_path(&file->f_path, path_buf, sizeof(path_buf));
++	if (IS_ERR(path)) {
++		LB_D(54, "d_path failed");
++		path = file_path(file, path_buf, sizeof(path_buf));
++		if (IS_ERR(path)) {
++			LB_D(57, "file_path also failed");
++			buf[0] = '\0';
++			return ERR_PTR(-ENOENT);
++		}
++	}
++	len = strlen(path);
++	if (prefix_len + len > 4095)
++		len = 4095 - prefix_len;
++	memcpy(buf + prefix_len, path, len);
++	buf[prefix_len + len] = '\0';
++	return buf;
++}
++
++/* list_del() is not inlined into the big get_fileinfo in the stock link */
++static __always_inline void lb_list_del(struct list_head *entry)
++{
++	if (__list_del_entry_valid(entry)) {
++		entry->next->prev = entry->prev;
++		WRITE_ONCE(entry->prev->next, entry->next);
++	}
++	entry->next = LIST_POISON1;
++	entry->prev = LIST_POISON2;
++}
++
++static __always_inline int file_sequential_launch_reset_fileinfo(struct file_info *info, struct file *file)
++{
++	loff_t size;
++
++	if (info->bitmaps)
++		kfree(info->bitmaps);
++	info->collect_num = 0;
++	info->dev = file->f_inode->i_sb->s_dev;
++	info->ino = file->f_inode->i_ino;
++	info->mtime = file->f_inode->i_mtime;
++	info->ref = 3;
++	size = min_t(loff_t, i_size_read(file->f_inode), 1UL << 31);
++	info->nr_pages = (size + 0xfff) >> 12;
++	info->bitmap_longs = BITS_TO_LONGS((int)((size + 0xfff) >> 12));
++	info->bitmaps = bitmap_zalloc(info->nr_pages, GFP_KERNEL);
++	if (!info->bitmaps) {
++		LB_E(647, "alloc file_info bitmaps err");
++		if (info->path)
++			kfree(info->path);
++		lb_list_del(&info->list);
++		if (info)
++			kfree(info);
++		return -ENOMEM;
++	}
++	return 0;
++}
++
++static noinline int file_sequential_get_fileinfo(struct package_info *active_package, struct file *file, struct file_info **pinfo)
++{
++	struct file_info *info;
++	struct list_head *head = &active_package->file_infos;
++	struct inode *inode;
++	char *path;
++	size_t len;
++	int plen;
++	loff_t size;
++	int i;
++
++	path = lb_file_path(file, g_manager->path_buf);
++	if (IS_ERR(path)) {
++		LB_E(671, "find filepath error\n");
++		return -1;
++	}
++	if (!list_empty(head)) {
++		list_for_each_entry(info, head, list) {
++			if (info->dev == file->f_inode->i_sb->s_dev && !strcmp(info->path, path)) {
++				if (!info->is_moved) {
++					list_move(&info->list, head);
++					info->is_moved = true;
++				}
++				info->is_collected = true;
++				*pinfo = info;
++				inode = file->f_inode;
++				if (info->ino != inode->i_ino || inode->i_mtime.tv_sec != info->mtime.tv_sec) {
++					if (file_sequential_launch_reset_fileinfo(info, file))
++						return -1;
++				}
++				return 0;
++			}
++		}
++	}
++
++	if (!g_collect_pinfile) {
++		if (!strncmp(path, "/system", 7))
++			return -1;
++		if (!strncmp(path, "/system_ext", 11))
++			return -1;
++	}
++	if (g_collect_specify_filetype) {
++		const char *name;
++		bool match = false;
++		const char * const *ext;
++
++		if (!file->f_path.dentry)
++			return -1;
++		name = file->f_path.dentry->d_name.name;
++		if (!name)
++			return -1;
++		len = strlen(name);
++		for (ext = file_type_list; *ext; ext++) {
++			size_t elen = strlen(*ext);
++
++			if (len < elen + 2)
++				continue;
++			for (i = 1; i < len - elen; i++) {
++				if (name[i] == '.' && !strncasecmp(name + i + 1, *ext, elen)) {
++					match = true;
++					break;
++				}
++			}
++			if (match)
++				break;
++		}
++		if (!match)
++			return -1;
++	}
++
++	info = kzalloc(sizeof(*info), GFP_KERNEL);
++	if (!info) {
++		LB_E(693, "alloc file_info err");
++		return -1;
++	}
++	info->collect_num = 0;
++	info->dev = file->f_inode->i_sb->s_dev;
++	info->ino = file->f_inode->i_ino;
++	info->mtime = file->f_inode->i_mtime;
++	info->is_moved = true;
++	info->is_collected = true;
++	info->ref = 3;
++	size = min_t(loff_t, i_size_read(file->f_inode), 1UL << 31);
++	info->nr_pages = (size + 0xfff) >> 12;
++	info->bitmap_longs = BITS_TO_LONGS((int)((size + 0xfff) >> 12));
++	info->bitmaps = bitmap_zalloc(info->nr_pages, GFP_KERNEL);
++	if (!info->bitmaps) {
++		LB_E(709, "alloc file_info bitmaps err");
++		goto free_info;
++	}
++	plen = strlen(path);
++	info->path = kzalloc(plen + 1, GFP_KERNEL);
++	if (!info->path) {
++		LB_E(716, "info->path alloc fail\n");
++		bitmap_free(info->bitmaps);
++		goto free_info;
++	}
++	strncpy(info->path, path, plen + 1);
++	*pinfo = info;
++	list_add(&info->list, head);
++	active_package->file_num++;
++	{
++		unsigned long sz = plen + 1 + info->bitmap_longs * sizeof(unsigned long) + sizeof(*info);
++
++		info->mm_size = sz;
++		active_package->mm_size += sz;
++		g_manager->total_memory += info->mm_size;
++	}
++	return 0;
++free_info:
++	kfree(info);
++	return -1;
++}
++
++static inline bool mi_lb_file_is_collected(struct file_info *info)
++{
++	unsigned int k;
++
++	for (k = 0; k < g_manager->nr_files; k++) {
++		if (g_manager->files[k].dev == info->dev && g_manager->files[k].ino == info->ino)
++			break;
++	}
++	return k < g_manager->nr_files;
++}
++
++noinline void file_sequential_free_one_fileinfo(struct package_info *package, struct file_info *file_entry)
++{
++	list_del(&file_entry->list);
++	package->file_num--;
++	if (file_entry->path)
++		kfree(file_entry->path);
++	if (file_entry->bitmaps)
++		kfree(file_entry->bitmaps);
++	kfree(file_entry);
++}
++
++/* ---- real timing: file index lookup, dex bitmaps, ranges ---- */
++static noinline unsigned short real_timing_lookup_file_index(struct package_info *package, struct real_timing_file_node *file_lists,
++							      unsigned short *filename_count, struct collect_info *collect_info)
++{
++	unsigned short idx = *filename_count;
++	unsigned short nr_files = g_manager->nr_files;
++	struct real_timing_file_node *node;
++	struct inode *inode;
++	char *path;
++	unsigned int len;
++	int i;
++
++	for (i = 0; i < idx; i++) {
++		inode = collect_info->file->f_inode;
++		if (file_lists[i].dev == inode->i_sb->s_dev && file_lists[i].ino == inode->i_ino)
++			return i;
++	}
++	if (idx >= nr_files)
++		return nr_files;
++	path = lb_file_path(collect_info->file, g_manager->path_buf);
++	if (IS_ERR(path)) {
++		LB_E(758, "find filepath error\n");
++		return g_manager->nr_files;
++	}
++	len = strlen(path) + 1;
++	node = &file_lists[idx];
++	node->path_len = len;
++	node->path = kzalloc(len, GFP_KERNEL);
++	if (!node->path) {
++		LB_E(764, "info->path alloc fail\n");
++		return g_manager->nr_files;
++	}
++	node->dev = collect_info->file->f_inode->i_sb->s_dev;
++	node->ino = collect_info->file->f_inode->i_ino;
++	memcpy(node->path, path, node->path_len);	/* G55a: stock reloads path_len after kzalloc (FORTIFY compares it with the allocation size) */
++	node->i_mtime = collect_info->file->f_inode->i_mtime.tv_sec;
++	INIT_LIST_HEAD(&node->file_head);
++	if (g_file_page_reclaim_supported && package->is_file_page_reclaimed && strstr(node->path, package->owner.package_name))
++		node->is_dex_file = true;
++	package->file_info.paths_buffer_size += node->path_len;
++	package->file_info.file_nums++;
++	(*filename_count)++;
++	return idx;
++}
++
++static noinline void dex_files_for_bitmap_record(struct package_info *package, struct collect_info *collect_info,
++						 unsigned short file_index, struct real_timing_file_node *file_lists)
++{
++	struct real_timing_file_node *node = &file_lists[file_index];
++	struct reclaimed_file *rf;
++	const char *name;
++	loff_t size;
++	unsigned int type;
++	unsigned int nr_pages;
++
++	if (!node->is_dex_file)
++		return;
++	name = node->path;
++	if (strstr(name, ".apk"))
++		type = 0;
++	else if (strstr(name, ".odex"))
++		type = 1;
++	else if (strstr(name, ".vdex"))
++		type = 2;
++	else
++		return;
++	rf = &package->reclaimed_files[type];
++	size = min_t(loff_t, i_size_read(collect_info->file->f_inode), 1UL << 31);
++	size += 0xfff;
++	nr_pages = size >> 12;
++	if (!rf->bitmaps) {
++		rf->bitmap_longs = BITS_TO_LONGS(nr_pages);
++		rf->bitmaps = bitmap_zalloc(size >> 12, GFP_KERNEL);
++		if (!rf->bitmaps) {
++			LB_E(807, "alloc file_info bitmaps err");
++			return;
++		}
++		{
++			unsigned int bytes = rf->bitmap_longs * sizeof(unsigned long);	/* G55a: stock shifts in 32 bit (lsl w8,w8,#3) and adds the same value to both */
++
++			package->mm_size += bytes;
++			g_manager->total_memory += bytes;
++		}
++	}
++	if (collect_info->index + collect_info->nr > nr_pages)
++		return;
++	bitmap_set(rf->bitmaps, collect_info->index, collect_info->nr);
++}
++
++static int real_timing_file_range_cmp(void *priv, const struct list_head *a, const struct list_head *b)
++{
++	const struct real_timing_range_node *ra = list_entry(a, struct real_timing_range_node, list);
++	const struct real_timing_range_node *rb = list_entry(b, struct real_timing_range_node, list);
++
++	if (ra->start < rb->start)
++		return -1;
++	if (ra->start != rb->start)
++		return 1;
++	if (ra->end < rb->end)
++		return -1;
++	return ra->end != rb->end;
++}
++
++/* one range node per collected record, chained per file and in one global list */
++static __always_inline void real_timing_file_range_add_to_list(struct package_info *package, struct real_timing_file_node *file_lists,
++							       unsigned short *filename_count, struct list_head *range_list,
++							       size_t lists_size)
++{
++	struct real_timing_range_node *range;
++	int i;
++	unsigned short file_index;
++
++	for (i = 0; i < g_manager->nr_records; i++) {
++		range = kzalloc(sizeof(*range), GFP_KERNEL);
++		if (!range) {
++			LB_E(837, "alloc range_list err");
++			continue;
++		}
++		file_index = real_timing_lookup_file_index(package, file_lists, filename_count, &g_manager->records[i]);
++		if (file_index == g_manager->nr_files) {
++			LB_E(843, "file_index is g_manager->collected_num");
++			kfree(range);
++			continue;
++		}
++		range->seq = i;
++		range->file_index = file_index;
++		range->start = g_manager->records[i].index;
++		range->end = g_manager->records[i].nr + (unsigned int)g_manager->records[i].index;
++		range->valid = true;
++		list_add_tail(&range->list, &file_lists[file_index].file_head);
++		list_add_tail(&range->all_list, range_list);
++		if (g_file_page_reclaim_supported && package->is_file_page_reclaimed)
++			dex_files_for_bitmap_record(package, &g_manager->records[i], file_index, file_lists);
++	}
++	if (g_manager->extra_records && g_manager->nr_extra_records) {
++		for (i = 0; i < g_manager->nr_extra_records; i++) {
++			range = kzalloc(sizeof(*range), GFP_KERNEL);
++			if (!range) {
++				LB_E(866, "alloc range_list err");
++				continue;
++			}
++			file_index = real_timing_lookup_file_index(package, file_lists, filename_count, &g_manager->extra_records[i]);
++			if (file_index == g_manager->nr_files) {
++				LB_E(872, "file_index is g_manager->collected_num");
++				kfree(range);
++				continue;
++			}
++			range->seq = g_manager->nr_records + i;
++			range->file_index = file_index;
++			range->start = g_manager->extra_records[i].index;
++			range->end = g_manager->extra_records[i].nr + (unsigned int)g_manager->extra_records[i].index;
++			range->valid = true;
++			list_add_tail(&range->list, &file_lists[file_index].file_head);
++			list_add_tail(&range->all_list, range_list);
++			if (g_file_page_reclaim_supported && package->is_file_page_reclaimed)
++				dex_files_for_bitmap_record(package, &g_manager->extra_records[i], file_index, file_lists);
++		}
++	}
++}
++
++/* sort the ranges of every file and merge the neighbouring ones */
++static __always_inline void real_timing_file_range_merge(struct package_info *package, struct real_timing_file_node *file_lists)
++{
++	int i;
++
++	package->range_nums = 0;
++	for (i = 0; i < package->file_info.file_nums; i++) {
++		struct list_head *head = &file_lists[i].file_head;
++		struct list_head *pos;
++		struct real_timing_range_node *prev, *cur;
++
++		if (list_empty(head))
++			continue;
++		list_sort(NULL, head, real_timing_file_range_cmp);
++		package->range_nums++;
++		prev = list_first_entry(head, struct real_timing_range_node, list);
++		for (pos = head->next; pos != head; pos = pos->next) {
++			cur = list_entry(pos, struct real_timing_range_node, list);
++			if (cur == prev)
++				continue;
++			if (prev->end + g_max_gap_range >= cur->start) {
++				unsigned int end = max(prev->end, cur->end);
++				unsigned int start = min(prev->start, cur->start);
++
++				if (end - prev->start <= g_max_merge_range) {
++					if (prev->seq < cur->seq) {
++						prev->start = start;
++						prev->end = end;
++						cur->valid = false;
++					} else {
++						prev->valid = false;
++						cur->start = start;
++						cur->end = end;
++						prev = cur;
++					}
++					continue;
++				}
++			}
++			package->range_nums++;
++			prev = cur;
++		}
++	}
++}
++
++static __always_inline void real_timing_file_range_copy_to_array(struct package_info *package, struct list_head *range_list)
++{
++	struct real_timing_range_node *r, *tmp;
++	int n = 0;	/* G55a: stock indexes the ranges array with a signed counter (smaddl) */
++
++	package->ranges = kvmalloc(package->range_nums * sizeof(*package->ranges), GFP_KERNEL);
++	if (!package->ranges) {
++		LB_E(971, "alloc package->ranges err");
++		return;
++	}
++	package->ranges_buffer_size = package->range_nums * sizeof(*package->ranges);
++	package->mm_size += package->ranges_buffer_size;
++	g_manager->total_memory += package->ranges_buffer_size;
++	list_for_each_entry_safe(r, tmp, range_list, all_list) {
++		if (r->valid) {
++			package->ranges[n].file_index = r->file_index;
++			package->ranges[n].start = r->start;
++			package->ranges[n].end = r->end;
++			n++;
++		}
++		list_del(&r->all_list);
++		kfree(r);
++	}
++}
++
++static __always_inline int real_timing_file_path_copy_to_array(struct package_info *package, struct real_timing_file_node *file_lists)
++{
++	char *pos;
++	int i;
++
++	package->file_info.file_paths = kvmalloc(package->file_info.paths_buffer_size, GFP_KERNEL);
++	if (!package->file_info.file_paths) {
++		LB_E(1002, "alloc package->file_info.file_paths err");
++		return -ENOMEM;
++	}
++	package->mm_size += package->file_info.paths_buffer_size;
++	g_manager->total_memory += package->file_info.paths_buffer_size;
++	package->file_info.i_mtime_buffer_size = package->file_info.file_nums * sizeof(unsigned int);
++	package->file_info.i_mtime_buffer = kzalloc(package->file_info.i_mtime_buffer_size, GFP_KERNEL);
++	if (!package->file_info.i_mtime_buffer) {
++		LB_E(1011, "alloc package->file_info.i_mtime_buffer err");
++		kvfree(package->file_info.file_paths);
++		return -ENOMEM;
++	}
++	package->mm_size += package->file_info.i_mtime_buffer_size;
++	g_manager->total_memory += package->file_info.i_mtime_buffer_size;
++	pos = package->file_info.file_paths;
++	for (i = 0; i < package->file_info.file_nums; i++) {
++		if (pos + file_lists[i].path_len > package->file_info.file_paths + package->file_info.paths_buffer_size) {
++			LB_E(1021, "pos + file_lists[i].path_len > package->file_info.file_paths + package->file_info.paths_buffer_size");
++			return -ENOMEM;
++		}
++		memcpy(pos, file_lists[i].path, file_lists[i].path_len);
++		package->file_info.i_mtime_buffer[i] = file_lists[i].i_mtime;
++		kfree(file_lists[i].path);
++		file_lists[i].path = NULL;
++		pos += file_lists[i].path_len;
++	}
++	return 0;
++}
++
++static __always_inline void real_timing_app_compiler(struct package_info *package)
++{
++	struct real_timing_file_node *file_lists;
++	struct list_head range_list;
++	unsigned short collected_num = 0;
++	unsigned int nr_files;
++	int i;
++
++	if (g_manager->nr_records + g_manager->nr_extra_records == 0 || !g_manager->nr_files) {
++		LB_E(1041, "total collected == 0 || g_manager->collected_num == 0");
++		goto done;
++	}
++	nr_files = g_manager->nr_files;
++	file_lists = kzalloc(nr_files * sizeof(*file_lists), GFP_KERNEL);
++	if (!file_lists) {
++		LB_E(1047, "alloc file_list err");
++		goto done;
++	}
++	INIT_LIST_HEAD(&range_list);
++	real_timing_file_range_add_to_list(package, file_lists, &collected_num, &range_list, nr_files * sizeof(*file_lists));
++	real_timing_file_range_merge(package, file_lists);
++	real_timing_file_range_copy_to_array(package, &range_list);
++	if (real_timing_file_path_copy_to_array(package, file_lists)) {
++		LB_E(1056, "real_timing_file_path_copy_to_array err");
++		for (i = 0; i < package->file_info.file_nums; i++)
++			if (file_lists[i].path)
++				kfree(file_lists[i].path);
++	}
++	kfree(file_lists);
++done:
++	mi_lb_add_package_info(package);
++	package_info_put(package);
++}
++
++static __always_inline bool mi_lb_app_compiler(struct package_info *package)
++{
++	struct lb_owner owner;
++
++	memcpy(&owner, &package->owner, sizeof(owner));
++	mutex_lock(&g_manager->clear_lock);
++	if (package->is_cleared) {
++		package_info_put(package);
++		mutex_unlock(&g_manager->clear_lock);
++		return false;
++	}
++	if (mi_lb_is_in_package_list(package)) {
++		package->is_cleared = true;
++		package_info_put(package);
++		package_info_put(package);
++		mutex_unlock(&g_manager->clear_lock);
++		package = real_timing_package_init(&owner);
++		if (!package) {
++			LB_E(1135, "real_timing_package_init err");
++			return false;
++		}
++		atomic_inc(&package->refcount);
++	} else {
++		mutex_unlock(&g_manager->clear_lock);
++	}
++	real_timing_app_compiler(package);
++	return true;
++}
++
++static __always_inline void file_sequential_app_compiler(struct package_info *package)
++{
++	struct file_info *info, *next;
++	int i;
++
++	list_for_each_entry_safe(info, next, &package->file_infos, list)
++		info->is_collected = false;
++
++	if (g_manager->nr_records >= 0xac00)
++		g_manager->nr_records = 0xac00;
++	for (i = 0; i < g_manager->nr_records; i++) {
++		struct collect_info *rec = &g_manager->records[i];
++
++		if (file_sequential_get_fileinfo(package, rec->file, &info))
++			continue;
++		if (rec->index + rec->nr > info->nr_pages)
++			continue;
++		bitmap_set(info->bitmaps, rec->index, rec->nr);
++	}
++	if (g_manager->extra_records && g_manager->nr_extra_records) {
++		for (i = 0; i < g_manager->nr_extra_records; i++) {
++			struct collect_info *rec = &g_manager->extra_records[i];
++
++			if (file_sequential_get_fileinfo(package, rec->file, &info))
++				continue;
++			if (rec->index + rec->nr > info->nr_pages)
++				continue;
++			bitmap_set(info->bitmaps, rec->index, rec->nr);
++		}
++	}
++	list_for_each_entry_safe(info, next, &package->file_infos, list) {
++		info->is_moved = false;
++		if (mi_lb_file_is_collected(info))
++			info->ref = 3;
++		else if (--info->ref == 0)
++			file_sequential_free_one_fileinfo(package, info);
++	}
++	mi_lb_add_package_info(package);
++	package_info_put(package);
++}
++
++static __always_inline void mi_lb_compiler_do_work(void)
++{
++	struct package_info *package;
++	ktime_t start, end;
++
++	start = ktime_get();
++	mutex_lock(&g_manager->compiler_lock);
++	spin_lock(&g_manager->lock);
++	package = g_active_package.package;
++	memset(&g_active_package, 0, sizeof(g_active_package));
++	spin_unlock(&g_manager->lock);
++	if (!package) {
++		mutex_unlock(&g_manager->compiler_lock);
++		LB_E(1164, "package is null");
++		return;
++	}
++	if (package->is_real_timing)
++		mi_lb_app_compiler(package);
++	else
++		file_sequential_app_compiler(package);
++	mi_lb_record_buf_clear();
++	atomic_set(&collecting_, 0);
++	mutex_unlock(&g_manager->compiler_lock);
++	end = ktime_get();
++	LB_D(1180, "compiler finish, compile_time: %lld ms, total_apps: %u, total_memory: %lu.%02luMB",
++	     ktime_to_ms(ktime_sub(end, start)), g_manager->nr_real_timing_apps + g_manager->nr_file_sequential_apps,
++	     g_manager->total_memory >> 20, (g_manager->total_memory * 100 >> 20) % 100);
++	if (g_manager->total_memory > 0x500000)
++		LB_E(1186, "total_memory exceeded 5MB limit: %lu.%02luMB, total_apps: %u", g_manager->total_memory >> 20,
++		     (g_manager->total_memory * 100 >> 20) % 100, g_manager->nr_real_timing_apps + g_manager->nr_file_sequential_apps);
++}
++
++static int mi_lb_compiler_thread(void *data)
++{
++	struct lb_manager *mgr = data;
++
++	if (!data) {
++		LB_E(1195, "data is null");
++		return -EINVAL;
++	}
++	while (!kthread_should_stop()) {
++		wait_event_interruptible(mgr->compiler_wait, kthread_should_stop() || atomic_read(&collecting_));
++		if (kthread_should_stop())
++			break;
++		if (!atomic_read(&collecting_))
++			continue;
++		mi_lb_compiler_do_work();
++	}
++	return 0;
++}
++
++noinline int mi_lb_exit_manager(void)
++{
++	if (g_manager) {
++		kthread_stop(g_manager->compiler_thread);
++		mi_lb_record_buf_clear();
++		if (g_manager->records)
++			kvfree(g_manager->records);
++		if (g_manager)
++			kfree(g_manager);
++		g_manager = NULL;
++	}
++	return 0;
++}
++
++noinline int mi_lb_dealwith_preread_size_cmd(struct lb_app_preread_info_size *info_size)
++{
++	struct package_info *package;
++	struct file_info *f;
++	size_t size;
++	int ret;
++
++	LB_D(151, "preread size: package uid: %d, packagename: %s", info_size->app_info.owner.uid, info_size->app_info.owner.package_name);
++	mutex_lock(&g_manager->compiler_lock);
++	package = mi_lb_get_package_info(&info_size->app_info, false);
++	if (!package) {
++		LB_D(156, "app first cold start, No pre-reading");
++		ret = -1;
++		goto out;
++	}
++	if (package->is_real_timing) {
++		size = (size_t)package->file_info.i_mtime_buffer_size + package->file_info.paths_buffer_size +
++		       package->ranges_buffer_size + sizeof(struct lb_app_preread_info);
++		goto set_size;
++	}
++	if (list_empty(&package->file_infos))
++		goto no_files;
++	size = sizeof(struct lb_app_preread_info);
++	list_for_each_entry(f, &package->file_infos, list) {
++		if (f->is_collected)
++			size += f->bitmap_longs * sizeof(unsigned long) + sizeof(struct lb_file_sequential_file_info);
++	}
++	if (!size)
++		goto no_files;
++set_size:
++	info_size->info_size = size;
++	package_info_put(package);
++	ret = 0;
++	goto out;
++no_files:
++	LB_D(163, "app has collected, but no pre-reading files");
++	ret = -2;
++out:
++	mutex_unlock(&g_manager->compiler_lock);
++	return ret;
++}
++
++static inline int get_file_sequential_preread_info(struct package_info *package, struct lb_app_preread_info *info)
++{
++	struct file_info *f;
++	struct lb_file_sequential_file_info *pf;
++	size_t size = sizeof(*info), next_size, bytes;
++	size_t len;
++	unsigned int n;
++	const char *name;
++
++	info->file_sequential.file_num = 0;
++	list_for_each_entry_reverse(f, &package->file_infos, list) {
++		if (!f->is_collected)
++			continue;
++		bytes = (size_t)f->bitmap_longs << 3;
++		next_size = size + bytes + sizeof(*pf);
++		if (next_size > info->preread_info_buf_size) {
++			LB_E(39, "Exceeded preread_info memory size %zu", info->preread_info_buf_size);
++			break;
++		}
++		pf = (struct lb_file_sequential_file_info *)((char *)info + size);
++		pf->mtime = f->mtime;
++		pf->ino = f->ino;
++		pf->nr_pages = f->nr_pages;
++		name = f->path;
++		len = strlen(name);
++		n = len;
++		if (n > 255) {
++			LB_E(54, "file path is too long %s", name);
++			pf->path[0] = '\0';
++		} else {
++			char *dst = strncpy(pf->path, name, n);
++
++			dst[n] = '\0';
++		}
++		pf->bitmap_longs = f->bitmap_longs;
++		memcpy(pf->bitmaps, f->bitmaps, bytes);
++		info->file_sequential.file_num++;
++		size = next_size;
++	}
++	return 0;
++}
++
++static inline int get_real_timing_preread_info(struct package_info *package, struct lb_app_preread_info *info)
++{
++	info->real_timing.file_nums = package->file_info.file_nums;
++	info->real_timing.i_mtimes_buffer_size = package->file_info.i_mtime_buffer_size;
++	info->real_timing.paths_buffer_size = package->file_info.paths_buffer_size;
++	info->real_timing.ranges_buffer_size = package->ranges_buffer_size;
++	info->real_timing.range_nums = package->range_nums;
++	size_t off;
++
++	memcpy((char *)(info + 1), package->file_info.i_mtime_buffer, package->file_info.i_mtime_buffer_size);
++	off = package->file_info.i_mtime_buffer_size + sizeof(*info);
++	memcpy((char *)info + off, package->file_info.file_paths, package->file_info.paths_buffer_size);
++	memcpy((char *)info + package->file_info.paths_buffer_size + off, package->ranges, package->ranges_buffer_size);
++	return 0;
++}
++
++noinline int mi_lb_dealwith_preread_info_cmd(struct lb_app_preread_info *info)
++{
++	struct package_info *package;
++
++	LB_D(183, "preread info uid: %d, packagename: %s", info->app_info.owner.uid, info->app_info.owner.package_name);
++	mutex_lock(&g_manager->compiler_lock);
++	package = mi_lb_get_package_info(&info->app_info, false);
++	if (!package) {
++		mutex_unlock(&g_manager->compiler_lock);
++		LB_D(189, "app first cold start, No pre-reading");
++		return -1;
++	}
++	if (package->is_real_timing)
++		get_real_timing_preread_info(package, info);
++	else
++		get_file_sequential_preread_info(package, info);
++	package_info_put(package);
++	mutex_unlock(&g_manager->compiler_lock);
++	return 0;
++}
++
++noinline bool package_info_do_destroy(struct package_info *package)
++{
++	struct file_info *f, *tmp;
++
++	if (package->is_real_timing) {
++		mutex_lock(&g_manager->real_timing_list_lock);
++		list_del(&package->app_list);
++		g_manager->nr_real_timing_apps--;
++		g_manager->total_memory -= package->mm_size;
++		if (package->ranges)
++			kvfree(package->ranges);
++		if (package->file_info.file_paths)
++			kvfree(package->file_info.file_paths);
++		if (package->file_info.i_mtime_buffer)
++			kvfree(package->file_info.i_mtime_buffer);
++		if (package->reclaimed_files[0].bitmaps)
++			kfree(package->reclaimed_files[0].bitmaps);
++		if (package->reclaimed_files[1].bitmaps)
++			kfree(package->reclaimed_files[1].bitmaps);
++		if (package->reclaimed_files[2].bitmaps)
++			kfree(package->reclaimed_files[2].bitmaps);
++		mutex_unlock(&g_manager->real_timing_list_lock);
++		kfree(package);
++		return true;
++	}
++	mutex_lock(&g_manager->file_sequential_list_lock);
++	list_del(&package->app_list);
++	g_manager->nr_file_sequential_apps--;
++	g_manager->total_memory -= package->mm_size;
++	mutex_unlock(&g_manager->file_sequential_list_lock);
++	list_for_each_entry_safe(f, tmp, &package->file_infos, list) {
++		list_del(&f->list);
++		package->file_num--;
++		if (f->path)
++			kfree(f->path);
++		if (f->bitmaps)
++			kfree(f->bitmaps);
++		kfree(f);
++	}
++	kfree(package);
++	return true;
++}
++
++noinline int mi_lb_dealwith_clear_cmd(struct cmd_app_info *app_info)
++{
++	struct package_info *package;
++
++	LB_D(93, "clear cmd : package uid: %d, pid: %d, packagename: %s", app_info->owner.uid, app_info->owner.pid, app_info->owner.package_name);
++	mutex_lock(&g_manager->clear_lock);
++	package = mi_lb_get_package_info(app_info, false);
++	if (!package) {
++		mutex_unlock(&g_manager->clear_lock);
++		LB_D(99, "app not found, don't clear");
++		return -1;
++	}
++	if (!package->is_cleared) {
++		package->is_cleared = true;
++		package_info_put(package);
++	}
++	package_info_put(package);
++	mutex_unlock(&g_manager->clear_lock);
++	return 0;
++}
++
++static int lb_collect_show(struct seq_file *m, void *v)
++{
++	struct package_info *p;
++	int i;
++
++	seq_printf(m, "iorap version: %u.%u.%u\n", 3, 0, 0);
++	seq_printf(m, "total memory size %lu app_num: %u\n", g_manager->total_memory,
++		   g_manager->nr_file_sequential_apps + g_manager->nr_real_timing_apps);
++	mutex_lock(&g_manager->file_sequential_list_lock);
++	if (list_empty(&g_manager->file_sequential_list)) {
++		seq_puts(m, "file sequential collect app is empty\n");
++	} else {
++		seq_printf(m, "file sequential mode aps[%u] list:\n", g_manager->nr_file_sequential_apps);
++		i = 0;
++		list_for_each_entry(p, &g_manager->file_sequential_list, app_list) {
++			seq_printf(m, "[%d] app:%s, uid:%d, file num: %d, mm size: %d\n", i++, p->owner.package_name,
++				   p->owner.uid, p->file_num, p->mm_size);
++		}
++	}
++	mutex_unlock(&g_manager->file_sequential_list_lock);
++	seq_printf(m, "real timing mode apps[%u] list:\n", g_manager->nr_real_timing_apps);
++	mutex_lock(&g_manager->real_timing_list_lock);
++	if (list_empty(&g_manager->real_timing_list)) {
++		seq_puts(m, "file sequential collect app  is empty\n");
++	} else {
++		i = 0;
++		list_for_each_entry(p, &g_manager->real_timing_list, app_list) {
++			seq_printf(m, "[%d] app:%s, uid:%d, file num: %d, mm size: %d\n", i++, p->owner.package_name,
++				   p->owner.uid, p->file_info.file_nums, p->mm_size);
++		}
++	}
++	mutex_unlock(&g_manager->real_timing_list_lock);
++	return 0;
++}
++
++static int lb_collect_file_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, lb_collect_show, NULL);
++}
++
++static const struct proc_ops lb_collect_file_fops = {
++	.proc_open = lb_collect_file_open,
++	.proc_read = seq_read,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++};
++
++static inline s64 lb_hot_cnt(void)
++{
++	s64 c = atomic64_read(&g_hot_mps.stat.total_swapin_count);
++
++	return (u64)c > 1 ? c : 1;
++}
++
++static int lb_hot_collect_show(struct seq_file *m, void *v)
++{
++	struct mps_rec *rec;
++	int i = 0;
++	s64 avg_rlock, avg_swapin, avg_fadvise, avg_total;
++
++	avg_rlock = atomic64_read(&g_hot_mps.stat.total_rlock_time) / lb_hot_cnt();
++	avg_swapin = atomic64_read(&g_hot_mps.stat.total_swapin_time) / lb_hot_cnt();
++	avg_fadvise = atomic64_read(&g_hot_mps.stat.total_fadvise_time) / lb_hot_cnt();
++	avg_total = atomic64_read(&g_hot_mps.stat.total_preread_time) / lb_hot_cnt();
++	seq_printf(m, "######################################################################\nmin_swapin, time: %lld, app: %s\nmax_swapin, time: %lld, app: %s\navg time, rlock: %lld, swapin: %lld, fadvise: %lld, total: %lld, total count: %lld\ninterrupt, by ioctl: %lld, by rlock: %lld, by swapin: %lld\nmemory usage, pte_segment: %u (%luMB), pte_record: %u (%luMB)\n######################################################################\n",
++		   g_hot_mps.stat.min_swapin_time == LLONG_MAX ? 0 : g_hot_mps.stat.min_swapin_time,
++		   g_hot_mps.stat.shortest_app,
++		   g_hot_mps.stat.max_swapin_time, g_hot_mps.stat.longest_app,
++		   avg_rlock, avg_swapin, avg_fadvise, avg_total,
++		   atomic64_read(&g_hot_mps.stat.total_swapin_count),
++		   atomic64_read(&g_hot_mps.stat.interrupt_count[0]),
++		   atomic64_read(&g_hot_mps.stat.interrupt_count[1]),
++		   atomic64_read(&g_hot_mps.stat.interrupt_count[2]),
++		   atomic_read(&g_hot_mps.nr_alloc_segs),
++		   ((unsigned long)atomic_read(&g_hot_mps.nr_alloc_segs) * sizeof(struct pte_segment)) >> 20,
++		   atomic_read(&g_hot_mps.nr_alloc_mps_recs),
++		   ((unsigned long)atomic_read(&g_hot_mps.nr_alloc_mps_recs) * sizeof(struct mps_rec)) >> 20);
++	spin_lock(&g_hot_mps.lock);
++	if (list_empty(&g_hot_mps.rec_list)) {
++		seq_puts(m, "g_hot_record_list_user0 is empty\n");
++	} else {
++		seq_printf(m, "snapshot: %u prepage: %u err: %u\n", g_hot_mps.nr_snapshot, g_hot_mps.nr_prepage, g_hot_mps.nr_error);
++		seq_printf(m, "anon: %llu pre_anon: %llu file: %llu pre_file: %llu\n",
++			   g_hot_mps.total_anon, g_hot_mps.total_pre_anon, g_hot_mps.total_file, g_hot_mps.total_pre_file);
++		list_for_each_entry(rec, &g_hot_mps.rec_list, list) {
++			seq_printf(m, "[%d] uid:%d pid:%d , segs %u pages %u %u pre %u %u hit %u %u, refer/active: %u/%u\n",
++				   i++, rec->uid, rec->tgid, rec->nr_segs, rec->snap_anon, rec->snap_file,
++				   rec->pre_anon, rec->pre_file, rec->f_d8, rec->f_dc, rec->f_b8, rec->f_b4);
++		}
++	}
++	spin_unlock(&g_hot_mps.lock);
++	return 0;
++}
++
++static int lb_hot_collect_file_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, lb_hot_collect_show, NULL);
++}
++
++static const struct proc_ops lb_hot_collect_file_fops = {
++	.proc_open = lb_hot_collect_file_open,
++	.proc_read = seq_read,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++};
++
++static inline int mi_lb_create_proc(void)
++{
++	struct proc_dir_entry *dir;
++
++	dir = proc_mkdir("iorap_node", NULL);
++	if (!dir) {
++		LB_E(170, "proc_mkdir failed\n");
++		return -ENOMEM;
++	}
++	if (!proc_create("collect", 0, dir, &lb_collect_file_fops)) {
++		remove_proc_entry("iorap_node", NULL);
++		LB_E(177, "proc_create lb_collect failed\n");
++		return -ENOMEM;
++	}
++	if (!proc_create("hot_collect", 0, dir, &lb_hot_collect_file_fops)) {
++		remove_proc_entry("collect", dir);
++		remove_proc_entry("iorap_node", NULL);
++		LB_E(185, "proc_create lb_hot_collect failed\n");
++		return -ENOMEM;
++	}
++	return 0;
++}
++
++noinline int mi_lb_dbg_init(void)
++{
++	if (mi_lb_create_proc()) {
++		LB_E(199, "lb_create_proc failed\n");
++		return -ENOMEM;
++	}
++	return 0;
++}
+diff --git a/drivers/xiaomi/lb/lb_hot.c b/drivers/xiaomi/lb/lb_hot.c
+new file mode 100644
+index 0000000..e8db800
+--- /dev/null
++++ b/drivers/xiaomi/lb/lb_hot.c
+@@ -0,0 +1,642 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Reconstructed from the stock lb.ko by reverse engineering; not original source. (hot pte snapshot/preread) */
++/* the stock build keeps xa_insert() (a header inline) out of line: provide a noinline copy below */
++#define xa_insert __lb_hdr_xa_insert
++#include "lb.h"
++#undef xa_insert
++static noinline __must_check int xa_insert(struct xarray *xa, unsigned long index, void *entry, gfp_t gfp)
++{
++	int err;
++
++	might_alloc(gfp);
++	xa_lock(xa);
++	err = __xa_insert(xa, index, entry, gfp);
++	xa_unlock(xa);
++	return err;
++}
++
++
++struct lb_hot_mps g_hot_mps;
++
++/* ================= hot (pte snapshot / preread) part ================= */
++
++struct swap_iocb;
++extern struct page *read_swap_cache_async(swp_entry_t entry, gfp_t gfp_mask, struct vm_area_struct *vma,
++					  unsigned long addr, struct swap_iocb **plug);
++
++static void mps_delayed_free_rec(struct rcu_head *head);
++
++static noinline struct pte_segment *mps_alloc_seg(struct lb_hot_mps *hot, gfp_t gfp)
++{
++	struct pte_segment *seg;
++
++	if (atomic_read(&hot->nr_alloc_segs) >= g_max_pte_segment_count)
++		return NULL;
++	seg = kmem_cache_zalloc(hot->seg_cachep, gfp);
++	if (seg)
++		atomic_inc(&hot->nr_alloc_segs);
++	return seg;
++}
++
++static noinline void mps_free_seg(struct lb_hot_mps *hot, struct pte_segment *seg)
++{
++	atomic_dec(&hot->nr_alloc_segs);
++	kmem_cache_free(hot->seg_cachep, seg);
++}
++
++static noinline struct pte_segment *mps_rec_load_seg(struct mps_rec *rec, unsigned long index, unsigned int type)
++{
++	struct xarray *xa = &rec->seg_tree[type];
++	struct pte_segment *seg;
++
++	seg = xa_load(xa, index);
++	if (unlikely(!seg)) {
++		struct lb_hot_mps *hot = rec->hot;
++		int err;
++
++		seg = mps_alloc_seg(hot, GFP_NOWAIT);
++		if (!seg) {
++			LB_E(77, "alloc seg failed");
++			return NULL;
++		}
++		err = xa_insert(xa, index, seg, GFP_NOWAIT);
++		if (err) {
++			mps_free_seg(hot, seg);
++			LB_E(83, "insert seg failed");
++			return NULL;
++		}
++		rec->nr_segs++;
++	}
++	rec->cur_seg = seg;
++	rec->cur_idx = index;
++	rec->cur_type = type;
++	return seg;
++}
++
++static inline void mps_free_tree(struct lb_hot_mps *hot, struct xarray *xa)
++{
++	unsigned long index;
++	void *seg;
++
++	xa_for_each(xa, index, seg) {
++		atomic_dec(&hot->nr_alloc_segs);
++		kmem_cache_free(hot->seg_cachep, seg);
++		xa_erase(xa, index);
++	}
++}
++
++static void mps_delayed_free_rec(struct rcu_head *head)
++{
++	struct mps_rec *rec = container_of(head, struct mps_rec, rcu);
++	struct lb_hot_mps *hot = rec->hot;
++
++	mmdrop(rec->mm);
++	mps_free_tree(hot, &rec->seg_tree[0]);
++	mps_free_tree(hot, &rec->seg_tree[1]);
++	kfree(rec);
++	atomic_dec(&hot->nr_alloc_mps_recs);
++}
++
++static noinline void mps_unlink_rec_locked(struct mm_struct *mm)
++{
++	struct mps_rec *rec;
++
++	rec = xa_load(&g_hot_mps.rec_tree, (unsigned long)mm);
++	if (!rec || rec->mm != mm)
++		return;
++	if (atomic_read(&rec->refcount) != 1)
++		return;
++	g_hot_mps.total_pre_anon += rec->pre_anon;
++	g_hot_mps.total_pre_file += rec->pre_file;
++	g_hot_mps.nr_snapshot--;
++	list_del(&rec->list);
++	xa_erase(&g_hot_mps.rec_tree, (unsigned long)mm);
++	if (atomic_dec_and_test(&rec->refcount))
++		call_rcu(&rec->rcu, mps_delayed_free_rec);
++}
++
++static void mps_rec_mmput_hook(void *data, struct mm_struct *mm)
++{
++	if (!mm)
++		return;
++	spin_lock(&g_hot_mps.lock);
++	mps_unlink_rec_locked(mm);
++	spin_unlock(&g_hot_mps.lock);
++}
++
++noinline int lb_hot_init(void)
++{
++	LB_I(860, "init");
++	memset(&g_hot_mps, 0, sizeof(g_hot_mps));
++	g_hot_mps.seg_cachep = kmem_cache_create("pte_segment", sizeof(struct pte_segment), 8, SLAB_ACCOUNT, NULL);
++	if (!g_hot_mps.seg_cachep)
++		return -ENOMEM;
++	INIT_LIST_HEAD(&g_hot_mps.rec_list);
++	xa_init(&g_hot_mps.rec_tree);
++	atomic_set(&g_hot_mps.nr_alloc_segs, 0);
++	atomic_set(&g_hot_mps.nr_alloc_mps_recs, 0);
++	g_hot_mps.stat.min_swapin_time = LLONG_MAX;
++	register_trace_android_vh_mmput_mm(mps_rec_mmput_hook, NULL);
++	return 0;
++}
++
++noinline void lb_hot_exit(void)
++{
++	struct mps_rec *rec, *next;
++
++	LB_I(869, "exit");
++	unregister_trace_android_vh_mmput_mm(mps_rec_mmput_hook, NULL);
++	spin_lock(&g_hot_mps.lock);
++	list_for_each_entry_safe(rec, next, &g_hot_mps.rec_list, list)
++		mps_unlink_rec_locked(rec->mm);
++	spin_unlock(&g_hot_mps.lock);
++	rcu_barrier();
++	kmem_cache_destroy(g_hot_mps.seg_cachep);
++}
++
++static inline void mps_rec_put(struct mps_rec *rec)
++{
++	if (atomic_dec_and_test(&rec->refcount))
++		call_rcu(&rec->rcu, mps_delayed_free_rec);
++}
++
++static inline int mps_link_rec(struct mps_rec *rec, struct mm_struct *mm)
++{
++	struct lb_hot_mps *hot = &g_hot_mps;
++	int err;
++
++	spin_lock(&hot->lock);
++	if (g_hot_mps.nr_snapshot > g_pte_max_active_apps - 1) {
++		struct mps_rec *oldest = list_last_entry(&g_hot_mps.rec_list, struct mps_rec, list);
++
++		LB_D(218, "shrink app, uid: %u, pid: %u", oldest->uid, oldest->tgid);
++		mps_unlink_rec_locked(oldest->mm);
++	}
++	spin_lock(&g_hot_mps.rec_tree.xa_lock);
++	err = __xa_insert(&g_hot_mps.rec_tree, (unsigned long)mm, rec, GFP_NOWAIT);
++	spin_unlock(&g_hot_mps.rec_tree.xa_lock);
++	if (err) {
++		LB_E(223, "insert mps_rec encounter: %d", err);
++		spin_unlock(&rec->hot->lock);
++		return err;
++	}
++	atomic_inc(&rec->refcount);
++	list_add(&rec->list, &hot->rec_list);
++	g_hot_mps.nr_snapshot++;
++	spin_unlock(&rec->hot->lock);
++	return 0;
++}
++
++static inline struct mps_rec *mps_alloc_record(unsigned int tgid, unsigned int uid, struct mm_struct *mm)
++{
++	struct mps_rec *mps_rec;
++
++	mps_rec = kzalloc(sizeof(*mps_rec), GFP_NOWAIT);
++	if (!mps_rec) {
++		LB_E(243, "alloc mps_rec %u failed", tgid);
++		return NULL;
++	}
++	atomic_inc(&g_hot_mps.nr_alloc_mps_recs);
++	mps_rec->tgid = tgid;
++	mps_rec->uid = uid;
++	xa_init(&mps_rec->seg_tree[0]);
++	xa_init(&mps_rec->seg_tree[1]);
++	mutex_init_b(&mps_rec->rec_lock);
++	atomic_set(&mps_rec->refcount, 1);
++	mps_rec->hot = &g_hot_mps;
++	mps_rec->last_jiffies = jiffies;
++	mps_rec->mm = mm;
++	if (mps_link_rec(mps_rec, mm)) {
++		LB_E(259, "mps_rec %u can not link", tgid);
++		kfree(mps_rec);
++		atomic_dec(&g_hot_mps.nr_alloc_mps_recs);
++		return NULL;
++	}
++	mmgrab(mm);
++	return mps_rec;
++}
++
++static inline struct mps_rec *mps_find_check_record(struct mps_rec *rec, unsigned int tgid, unsigned int uid)
++{
++	if (rec && !(rec->tgid == tgid && rec->uid == uid)) {
++		LB_E(295, "mps_rec %u %d not equal task %u %u", rec->tgid, rec->uid, tgid, uid);
++		mps_rec_put(rec);
++		return NULL;
++	}
++	return rec;
++}
++
++static struct mps_rec *mps_find_get_record(int pid, bool create)
++{
++	struct task_struct *task;
++	struct mm_struct *mm;
++	struct mps_rec *rec;
++	unsigned int tgid;
++	unsigned int uid;
++
++	task = get_pid_task(find_vpid(pid), PIDTYPE_PID);
++	if (!task) {
++		LB_E(314, "get_pid_task %u failed", pid);
++		return NULL;
++	}
++	mm = get_task_mm(task);
++	if (!mm) {
++		rec = NULL;
++		goto out_task;
++	}
++	tgid = task->tgid;
++	uid = task_uid(task).val;
++
++	spin_lock(&g_hot_mps.lock);
++	rec = xa_load(&g_hot_mps.rec_tree, (unsigned long)mm);
++	if (rec) {
++		if (rec->mm != mm || !atomic_inc_not_zero(&rec->refcount))
++			rec = NULL;
++	}
++	spin_unlock(&g_hot_mps.lock);
++
++	if (!create) {
++		rec = mps_find_check_record(rec, tgid, uid);
++	} else if (rec) {
++		mps_rec_put(rec);
++		rec = NULL;
++	} else {
++		rec = mps_alloc_record(tgid, uid, mm);
++	}
++	mmput(mm);
++out_task:
++	put_task_struct(task);
++	return rec;
++}
++
++noinline int mi_lb_dealwith_pte_clean_cmd(struct lb_owner *owner)
++{
++	struct mps_rec *rec, *tmp;
++
++	spin_lock(&g_hot_mps.lock);
++	list_for_each_entry_safe(rec, tmp, &g_hot_mps.rec_list, list) {
++		if (rec->tgid == owner->pid && rec->uid == owner->uid) {
++			mps_unlink_rec_locked(rec->mm);
++			break;
++		}
++	}
++	spin_unlock(&g_hot_mps.lock);
++	return 0;
++}
++
++noinline int mi_lb_dealwith_pte_interrupt_cmd(struct lb_owner *owner)
++{
++	struct mps_rec *rec;
++	struct mm_struct *mm;
++
++	LB_D(776, "uid: %d, pid: %d, packagename: %s", owner->uid, owner->pid, owner->package_name);
++	rec = mps_find_get_record(owner->pid, false);
++	if (!rec) {
++		LB_E(780, "mps_rec %u maybe no snapshot", owner->pid);
++		return -2;
++	}
++	LB_D(784, "uid: %d, pid: %d, packagename: %s, interrupt preread", owner->uid, owner->pid, owner->package_name);
++	rec->interrupted = 1;
++	atomic64_inc(&g_hot_mps.stat.interrupt_count[0]);
++	mm = rec->mm;
++	mps_rec_put(rec);
++	spin_lock(&g_hot_mps.lock);
++	mps_unlink_rec_locked(mm);
++	spin_unlock(&g_hot_mps.lock);
++	return 0;
++}
++
++static int mps_hot_pte_range(pmd_t *pmd, unsigned long addr, unsigned long end, struct mm_walk *walk)
++{
++	struct mps_rec *rec = walk->private;
++	struct vm_area_struct *vma = walk->vma;
++	struct file *file;
++	spinlock_t *ptl = NULL;
++	pte_t *pte;
++	int ret = 0;
++	unsigned int type;
++	int nr = 0;
++	int huge = pmd_trans_huge(*pmd);
++
++	if (pmd_devmap(*pmd) || huge)
++		return 0;
++	file = vma->vm_file;
++	if (!g_pte_anon_swapin_enable && !file)
++		return 0;
++	if (!g_pte_fadvise_enable && file)
++		return 0;
++	type = g_pte_mark_file_anon_enable && file;
++	pte = pte_offset_map_lock(vma->vm_mm, pmd, addr, &ptl);
++	if (!pte)
++		return 0;
++	for (; addr != end; pte++, addr += PAGE_SIZE) {
++		pte_t ptent = *pte;
++		struct page *page;
++		struct pte_segment *seg;
++		unsigned long idx;
++
++		if (!pte_present(ptent))
++			continue;
++		page = vm_normal_page(vma, addr, ptent);
++		if (!page)
++			continue;
++		if (PageActive(page)) {
++			rec->f_b4++;
++		} else {
++			bool referenced = PageReferenced(page);
++
++			if (!pte_young(ptent)) {
++				if (referenced)
++					rec->f_bc++;
++				continue;
++			}
++			rec->f_c0++;
++			if (!referenced)
++				continue;
++			rec->f_bc++;
++			rec->f_b8++;
++		}
++		idx = addr >> 21;
++		seg = NULL;
++		if (idx == rec->cur_idx && type == rec->cur_type)
++			seg = rec->cur_seg;
++		if (!seg)
++			seg = mps_rec_load_seg(rec, idx, type);
++		if (unlikely(!seg)) {
++			ret = -ENOMEM;
++			break;
++		}
++		seg->pagemap[(addr >> 18) & 7] |= 1UL << ((addr >> 12) & 63);
++		nr++;
++	}
++	pte_unmap_unlock(pte, ptl);
++	if (!vma->vm_file)
++		rec->snap_anon += nr;
++	else
++		rec->snap_file += nr;
++	return ret;
++}
++
++struct mps_swapin_priv {
++	struct mps_rec *rec;
++	struct vm_area_struct *vma;
++};
++
++static int mps_swapin_walk_pmd_entry(pmd_t *pmd, unsigned long addr, unsigned long end, struct mm_walk *walk)
++{
++	struct mps_swapin_priv *priv = walk->private;
++	struct mps_rec *rec = priv->rec;
++	struct vm_area_struct *vma = priv->vma;
++	spinlock_t *ptl;
++	pte_t *pte = NULL;
++
++	for (; addr < end; addr += PAGE_SIZE) {
++		pte_t ptent;
++		swp_entry_t entry;
++		struct page *page;
++
++		if (!pte) {
++			pte = pte_offset_map_lock(vma->vm_mm, pmd, addr, &ptl);
++			if (!pte)
++				return 0;
++		} else {
++			pte++;
++		}
++		ptent = READ_ONCE(*pte);
++		if (!is_swap_pte(ptent))
++			continue;
++		entry = pte_to_swp_entry(ptent);
++		if (non_swap_entry(entry))
++			continue;
++		pte_unmap_unlock(pte, ptl);
++		page = read_swap_cache_async(entry, GFP_HIGHUSER_MOVABLE, vma, addr, NULL);
++		pte = NULL;
++		if (page) {
++			put_page(page);
++			rec->pre_anon++;
++		}
++	}
++	if (pte)
++		pte_unmap_unlock(pte, ptl);
++	return 0;
++}
++
++noinline int mi_lb_dealwith_pte_snapshot_cmd(struct lb_owner *owner)
++{
++	struct mps_rec *rec;
++	struct mm_struct *mm;
++	struct vm_area_struct *vma;
++	int ret = 0;
++
++	LB_D(688, "uid: %d, pid: %d, packagename: %s", owner->uid, owner->pid, owner->package_name);
++	rec = mps_find_get_record(owner->pid, true);
++	if (!rec) {
++		LB_E(692, "mps_rec %u maybe has snapshot", owner->pid);
++		return 0;
++	}
++	mutex_lock(&rec->rec_lock);
++	mm = rec->mm;
++	struct mm_walk_ops ops = { .pmd_entry = mps_hot_pte_range };
++	VMA_ITERATOR(vmi, mm, 0);
++	mmap_read_lock(mm);
++	for_each_vma(vmi, vma) {
++		if (!vma->vm_file && !(vma->vm_end >> 32))
++			continue;
++		if (vma->vm_flags & (VM_PFNMAP | VM_MIXEDMAP))
++			continue;
++		ret = walk_page_range(mm, vma->vm_start, vma->vm_end, &ops, rec);
++		if (ret)
++			break;
++	}
++	mmap_read_unlock(mm);
++	spin_lock(&g_hot_mps.lock);
++	g_hot_mps.total_anon += rec->snap_anon;
++	g_hot_mps.total_file += rec->snap_file;
++	spin_unlock(&g_hot_mps.lock);
++	mutex_unlock(&rec->rec_lock);
++	mps_rec_put(rec);
++	if (ret)
++		g_hot_mps.nr_error++;
++	return ret;
++}
++
++static inline int mps_rec_prepage_seg_range(struct mps_rec *rec, struct pte_segment *seg, unsigned long index,
++					     unsigned int flags)
++{
++	unsigned long base = index << 21;
++	unsigned int start, end;
++	int ret;
++
++	start = find_next_bit(seg->pagemap, 512, 0);
++	end = find_next_zero_bit(seg->pagemap, 512, start + 1);
++	while (start < end) {
++		struct lb_hot_mps *hot;
++		struct mm_struct *mm;
++		struct vm_area_struct *vma;
++		struct file *file = NULL;
++		unsigned long addr, vend, off = 0, len;
++		s64 delta;
++		bool keep;
++
++		if (READ_ONCE(rec->interrupted))
++			return 0;
++		hot = rec->hot;
++		rec->rlock_start = ktime_get() / 1000;
++		mm = rec->mm;
++		mmap_read_lock(mm);
++		delta = ktime_get() / 1000 - rec->rlock_start;
++		keep = g_rlock_expire_interruput_enable && delta > g_rlock_acquire_threshold;
++		if (keep) {
++			rec->interrupted = 1;
++			atomic64_inc(&hot->stat.interrupt_count[1]);
++		}
++		len = (unsigned long)(end - start) << 12;
++		addr = base + ((unsigned long)start << 12);
++		vend = addr + len;
++		rec->rlock_total += delta;
++		vma = find_vma(rec->mm, addr);
++		ret = 0;
++		if (vma && !(vma->vm_flags & (VM_PFNMAP | VM_MIXEDMAP))) {
++			bool skip = false;
++
++			if (vma->vm_file && !(flags & 0x20))
++				skip = true;
++			if (!vma->vm_file && !(flags & 0x10))
++				skip = true;
++			if (!skip) {
++				if (vma->vm_end < vend)
++					vend = vma->vm_end;
++				if (vma->vm_file && get_file_rcu(vma->vm_file)) {
++					file = vma->vm_file;
++					off = (addr - vma->vm_start) + (vma->vm_pgoff << 12);
++				} else if (!keep) {
++					rec->swapin_start = ktime_get() / 1000;
++					struct mm_walk_ops ops = { .pmd_entry = mps_swapin_walk_pmd_entry };
++					struct mps_swapin_priv priv = { .rec = rec, .vma = vma };
++
++					ret = walk_page_range(rec->mm, addr, min(vma->vm_end, vend), &ops, &priv);
++					if (ret > 0)
++						ret = 0;
++					rec->swapin_total += ktime_get() / 1000 - rec->swapin_start;
++				}
++			}
++		}
++		mm = rec->mm;
++		mmap_read_unlock(mm);
++		if (file) {
++			len = vend - addr;
++			if (g_atrace_enable) {
++				const char *p = file_path(file, hot->pad70, 256);
++
++				LB_D(590, "pre_hot_file:%s [0x%lld 0x%lld]", p, (long long)off, (long long)(off + len));
++			}
++			rec->fadvise_start = ktime_get() / 1000;
++			ret = vfs_fadvise(file, off, len, POSIX_FADV_WILLNEED);
++			if (!ret)
++				rec->pre_file += len >> 12;
++			fput(file);
++			rec->fadvise_total += ktime_get() / 1000 - rec->fadvise_start;
++		}
++		if (ret)
++			return ret;
++		start = find_next_bit(seg->pagemap, 512, end + 1);
++		end = find_next_zero_bit(seg->pagemap, 512, start + 1);
++	}
++	return 0;
++}
++
++static inline int mps_rec_prepage(struct mps_rec *rec)
++{
++	struct lb_hot_mps *hot;
++	struct pte_segment *seg;
++	unsigned long index;
++	unsigned int flags = 0x30;
++	unsigned int snap_anon, snap_file;
++	bool first = true;
++	bool keep;
++	int type = 0;
++	int ret = 0;
++	s64 now;
++
++	snap_anon = rec->snap_anon;
++	snap_file = rec->snap_file;
++	rec->pre_anon = 0;
++	rec->pre_file = 0;
++	hot = rec->hot;
++	rec->total_start = ktime_get() / 1000;
++
++	do {
++		struct xarray *xa = &rec->seg_tree[type];
++
++		index = 0;
++		for (seg = xa_find(xa, &index, ULONG_MAX, XA_PRESENT); seg;
++		     seg = xa_find_after(xa, &index, ULONG_MAX, XA_PRESENT)) {
++			if (READ_ONCE(rec->interrupted))
++				goto finish;
++			ret = mps_rec_prepage_seg_range(rec, seg, index, flags);
++			if (!(rec->pre_anon < snap_anon))
++				flags &= ~0x10;
++			if (!(rec->pre_file < snap_file))
++				flags &= ~0x20;
++			if (!(flags & 0x30) || ret == -ENOMEM)
++				break;
++			now = ktime_get() / 1000;
++			if (g_swapin_expire_interruput_enable && now - rec->total_start > g_swapin_total_time_threshold) {
++				rec->interrupted = 1;
++				atomic64_inc(&hot->stat.interrupt_count[2]);
++				goto finish;
++			}
++		}
++		keep = g_pte_mark_file_anon_enable && g_pte_fadvise_enable && first;
++		first = false;
++		type = 1;
++	} while (keep);
++
++finish:
++	rec->total_time += ktime_get() / 1000 - rec->total_start;
++	LB_D(677, "mps_rec %u ret %d prepage %u %u seg %u, rlock: %lld, swapin: %lld, fadvise: %lld, total: %lld, interrupt: %d",
++	     rec->tgid, ret, rec->pre_anon, rec->pre_file, rec->nr_segs, rec->rlock_total, rec->swapin_total,
++	     rec->fadvise_total, rec->total_time, READ_ONCE(rec->interrupted));
++	return ret;
++}
++
++noinline int mi_lb_dealwith_pte_preread_cmd(struct lb_owner *owner)
++{
++	struct mps_rec *rec;
++	struct mm_struct *mm;
++	int ret;
++
++	LB_D(740, "uid: %d, pid: %d, packagename: %s", owner->uid, owner->pid, owner->package_name);
++	rec = mps_find_get_record(owner->pid, false);
++	if (!rec) {
++		LB_E(744, "mps_rec %u maybe no snapshot", owner->pid);
++		return 0;
++	}
++	mutex_lock(&rec->rec_lock);
++	ret = mps_rec_prepage(rec);
++	spin_lock(&g_hot_mps.lock);
++	g_hot_mps.nr_prepage++;
++	spin_unlock(&g_hot_mps.lock);
++	mutex_unlock(&rec->rec_lock);
++	if (rec->total_time < g_hot_mps.stat.min_swapin_time) {
++		g_hot_mps.stat.min_swapin_time = rec->total_time;
++		memcpy(g_hot_mps.stat.shortest_app, owner->package_name, 256);
++	}
++	if (rec->total_time > g_hot_mps.stat.max_swapin_time) {
++		g_hot_mps.stat.max_swapin_time = rec->total_time;
++		memcpy(g_hot_mps.stat.longest_app, owner->package_name, 256);
++	}
++	atomic64_add(rec->rlock_total, &g_hot_mps.stat.total_rlock_time);
++	atomic64_add(rec->swapin_total, &g_hot_mps.stat.total_swapin_time);
++	atomic64_add(rec->fadvise_total, &g_hot_mps.stat.total_fadvise_time);
++	atomic64_add(rec->total_time, &g_hot_mps.stat.total_preread_time);
++	atomic64_inc(&g_hot_mps.stat.total_swapin_count);
++	mm = rec->mm;
++	mps_rec_put(rec);
++	spin_lock(&g_hot_mps.lock);
++	mps_unlink_rec_locked(mm);
++	spin_unlock(&g_hot_mps.lock);
++	if (ret)
++		g_hot_mps.nr_error++;
++	return ret;
++}
+diff --git a/drivers/xiaomi/lb/lb_main.c b/drivers/xiaomi/lb/lb_main.c
+new file mode 100644
+index 0000000..cf549ad
+--- /dev/null
++++ b/drivers/xiaomi/lb/lb_main.c
+@@ -0,0 +1,396 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Reconstructed from the stock lb.ko by reverse engineering; not original source. (module glue, ioctl, init) */
++#include "lb.h"
++
++MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
++
++/* ---- module parameters / globals ---- */
++int g_lb_msg_level = 3;
++bool g_only_collect;
++bool g_atrace_enable;
++bool g_collect_specify_filetype;
++bool g_collect_pinfile = true;
++bool g_debug_verbose;
++bool g_rlock_expire_interruput_enable = true;
++bool g_swapin_expire_interruput_enable = true;
++unsigned long long g_rlock_acquire_threshold = 2000;
++unsigned long long g_swapin_total_time_threshold = 30000;
++bool g_pte_mark_file_anon_enable = true;
++bool g_pte_fadvise_enable;
++bool g_pte_anon_swapin_enable = true;
++unsigned int g_pte_max_active_apps = 50;
++unsigned int g_max_pte_segment_count = 1638400;
++bool g_file_page_reclaim_supported;
++bool g_real_timing_supported;
++unsigned int g_max_gap_range = 4;
++unsigned int g_max_merge_range = 128;
++unsigned int g_max_real_timing_apps = 50;
++unsigned int g_max_file_sequential_apps = 50;
++bool g_skip_background_readahead_enable;
++bool g_background_faultaround_disable;
++struct lb_owner debug_owner;
++
++module_param_named(lb_debug, g_lb_msg_level, int, 0644);
++MODULE_PARM_DESC(lb_debug, "iorap debug msg level");
++module_param_named(lb_only_collect, g_only_collect, bool, 0644);
++MODULE_PARM_DESC(lb_only_collect, "iorap only collect");
++module_param_named(lb_atrace_enable, g_atrace_enable, bool, 0644);
++MODULE_PARM_DESC(lb_atrace_enable, "iorap atrace enable");
++module_param_named(lb_collect_specify_filetype, g_collect_specify_filetype, bool, 0644);
++MODULE_PARM_DESC(lb_collect_specify_filetype, "iorap only collect specify filetype enable");
++module_param_named(lb_collect_pinfile, g_collect_pinfile, bool, 0644);
++MODULE_PARM_DESC(lb_collect_pinfile, "iorap collect pinfile");
++module_param_named(lb_debug_verbose, g_debug_verbose, bool, 0644);
++MODULE_PARM_DESC(lb_debug_verbose, "iorap debug verbose");
++module_param_named(lb_rlock_expire_interruput_enable, g_rlock_expire_interruput_enable, bool, 0644);
++MODULE_PARM_DESC(lb_rlock_expire_interruput_enable, "interrupt preread when mmap lock acquire time exceed threshold");
++module_param_named(lb_swapin_expire_interruput_enable, g_swapin_expire_interruput_enable, bool, 0644);
++MODULE_PARM_DESC(lb_swapin_expire_interruput_enable, "interrupt preread when swapin time exceed threshold");
++module_param_named(lb_rlock_acquire_threshold, g_rlock_acquire_threshold, ullong, 0644);
++MODULE_PARM_DESC(lb_rlock_acquire_threshold, "(in us) mmap lock acquire time exceed this threshold will stop preread");
++module_param_named(lb_swapin_total_time_threshold, g_swapin_total_time_threshold, ullong, 0644);
++MODULE_PARM_DESC(lb_swapin_total_time_threshold, "(in us) swapin time exceed this threshold will stop preread");
++module_param_named(lb_pte_mark_file_anon_enable, g_pte_mark_file_anon_enable, bool, 0644);
++MODULE_PARM_DESC(lb_pte_mark_file_anon_enable, "mark pte_segment as anon and file or not");
++module_param_named(lb_pte_fadvise_enable, g_pte_fadvise_enable, bool, 0644);
++MODULE_PARM_DESC(lb_pte_fadvise_enable, "fadvise enable or not");
++module_param_named(lb_pte_anon_swapin_enable, g_pte_anon_swapin_enable, bool, 0644);
++MODULE_PARM_DESC(lb_pte_anon_swapin_enable, "anon swapin enable or not");
++module_param_named(lb_pte_max_active_apps, g_pte_max_active_apps, uint, 0644);
++MODULE_PARM_DESC(lb_pte_max_active_apps, "max active apps");
++module_param_named(lb_max_pte_segment_count, g_max_pte_segment_count, uint, 0644);
++MODULE_PARM_DESC(lb_max_pte_segment_count, "max pte segment count to limit memory usage");
++module_param_named(lb_file_page_reclaim_supported, g_file_page_reclaim_supported, bool, 0644);
++MODULE_PARM_DESC(lb_file_page_reclaim_supported, "precise file-backed page reclaim supported");
++module_param_named(lb_real_timing_supported, g_real_timing_supported, bool, 0644);
++MODULE_PARM_DESC(lb_real_timing_supported, "real timing app launch boost supported");
++module_param_named(lb_max_gap_range, g_max_gap_range, uint, 0644);
++MODULE_PARM_DESC(lb_max_gap_range, "max gap range for file range merge");
++module_param_named(lb_max_merge_range, g_max_merge_range, uint, 0644);
++MODULE_PARM_DESC(lb_max_merge_range, "max merge range for file range merge");
++module_param_named(lb_max_real_timing_apps, g_max_real_timing_apps, uint, 0644);
++MODULE_PARM_DESC(lb_max_real_timing_apps, "max number of real timing apps");
++module_param_named(lb_max_file_sequential_apps, g_max_file_sequential_apps, uint, 0644);
++MODULE_PARM_DESC(lb_max_file_sequential_apps, "max number of file sequential apps");
++module_param_named(lb_skip_background_readahead_enable, g_skip_background_readahead_enable, bool, 0644);
++MODULE_PARM_DESC(lb_skip_background_readahead_enable, "skip background readahead enable or not");
++module_param_named(lb_background_faultaround_disable, g_background_faultaround_disable, bool, 0644);
++MODULE_PARM_DESC(lb_background_faultaround_disable, "background fault around disable or not");
++
++static struct {
++	int major;
++	struct class *cls;
++	struct device *dev;
++	void *unused;
++} g_lb_data;
++
++static bool is_real_timing_package(const char *package_name)
++{
++	if (package_name) {
++		if (!strcmp(package_name, "com.tencent.jkchess") ||
++		    !strcmp(package_name, "com.eg.android.AlipayGphone") ||
++		    !strcmp(package_name, "com.kugou.android") ||
++		    !strcmp(package_name, "com.tencent.KiHan") ||
++		    !strcmp(package_name, "com.tencent.tmgp.supercell.brawlstars") ||
++		    !strcmp(package_name, "com.tencent.msgame"))
++			return true;
++	}
++	return g_real_timing_supported;
++}
++
++static inline void lb_chrdev_unregister(void)
++{
++	if (g_lb_data.dev)
++		device_destroy(g_lb_data.cls, MKDEV(g_lb_data.major, 0));
++	if (g_lb_data.cls)
++		class_destroy(g_lb_data.cls);
++	if (g_lb_data.major >= 1)
++		__unregister_chrdev(g_lb_data.major, 0, 256, "iorap_dev");
++}
++
++static void lb_cold_exit(void)
++{
++	unregister_trace_android_vh_filemap_read(mi_lb_page_collect_on_readfile, NULL);
++	unregister_trace_android_vh_filemap_map_pages(mi_lb_page_collect_on_pagefault, NULL);
++	unregister_trace_android_vh_do_async_mmap_readahead(mi_lb_skip_async_mmap_readahead, NULL);
++	unregister_trace_android_vh_should_fault_around(should_skip_fault_around, NULL);
++	unregister_trace_android_vh_ra_tuning_max_page(adjust_readahead, NULL);
++	unregister_trace_android_vh_tune_mmap_readaround(adjust_readaround, NULL);
++	mi_lb_exit_manager();
++	lb_chrdev_unregister();
++}
++
++static long __attribute__((no_sanitize("array-bounds"))) mi_lb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct lb_owner owner = { 0 };
++	struct cmd_app_info app_info = { 0 };
++	struct lb_app_preread_info_size info_size = { 0 };
++	void __user *argp = (void __user *)arg;
++	struct lb_app_preread_info *info;
++	unsigned long buf_size;
++	unsigned int version;
++	int ret = 0;
++
++	switch (cmd) {
++	case 0xc1084c01 + 0:
++		if (copy_from_user(&app_info.owner, argp, sizeof(app_info.owner))) {
++			LB_E(147, "copy from user fail");
++			return -EFAULT;
++		}
++		app_info.owner.package_name[255] = '\0';
++		app_info.is_real_timing = is_real_timing_package(app_info.owner.package_name);
++		ret = mi_lb_dealwith_collect_cmd(APP_COLLECT_START, &app_info);
++		if (ret)
++			LB_E(154, "lb collect cmd fail");
++		break;
++	case 0xc1084c01 + 18:
++		if (copy_from_user(&owner, argp, sizeof(owner))) {
++			LB_E(271, "copy from user fail");
++			return -EFAULT;
++		}
++		owner.package_name[255] = '\0';
++		ret = mi_lb_dealwith_pte_interrupt_cmd(&owner);
++		if (ret)
++			LB_E(277, "lb pte interrupt fail");
++		break;
++	case 0xc1084c01 + 5:
++		if (copy_from_user(&app_info.owner, argp, sizeof(app_info.owner))) {
++			LB_E(230, "copy from user fail");
++			return -EFAULT;
++		}
++		debug_owner.uid = -1;
++		app_info.owner.package_name[255] = '\0';
++		app_info.is_real_timing = is_real_timing_package(app_info.owner.package_name);
++		ret = mi_lb_dealwith_collect_cmd(APP_LAUNCH_ABORT, &app_info);
++		if (ret)
++			LB_E(238, "lb collect abort fail");
++		break;
++	case 0xc1084c01 + 6:
++		if (g_only_collect)
++			return -1;
++		if (copy_from_user(&info_size, argp, sizeof(info_size))) {
++			LB_E(161, "copy from user fail");
++			return -EFAULT;
++		}
++		info_size.app_info.owner.package_name[255] = '\0';
++		info_size.app_info.is_real_timing = is_real_timing_package(info_size.app_info.owner.package_name);
++		ret = mi_lb_dealwith_preread_size_cmd(&info_size);
++		if (ret <= -2) {
++			LB_E(169, "lb preread size fail");
++			return -1;
++		}
++		if (ret == -1) {
++			LB_E(173, "lb app %s cold start", info_size.app_info.owner.package_name);
++			return -2;
++		}
++		if (copy_to_user(argp, &info_size, sizeof(info_size))) {
++			LB_E(177, "LB_GET_PREREAD_INFO_SIZE: copy to user fail");
++			return -EFAULT;
++		}
++		break;
++	case 0xc1084c01 + 4:
++		if (copy_from_user(&app_info.owner, argp, sizeof(app_info.owner))) {
++			LB_E(218, "copy from user fail");
++			return -EFAULT;
++		}
++		debug_owner.uid = -1;
++		app_info.owner.package_name[255] = '\0';
++		app_info.is_real_timing = is_real_timing_package(app_info.owner.package_name);
++		ret = mi_lb_dealwith_collect_cmd(APP_LAUNCH_FINISH, &app_info);
++		if (ret)
++			LB_E(226, "lb collect finish fail");
++		break;
++	case 0xc1084c01 + 2:
++		if (copy_from_user(&app_info.owner, argp, sizeof(app_info.owner))) {
++			LB_E(242, "copy from user fail");
++			return -EFAULT;
++		}
++		app_info.owner.package_name[255] = '\0';
++		app_info.is_real_timing = is_real_timing_package(app_info.owner.package_name);
++		mi_lb_dealwith_clear_cmd(&app_info);
++		ret = 0;
++		break;
++	case 0xc1084c01 + 7:
++		if (get_user(buf_size, (unsigned long __user *)(arg + 0x110))) {
++			LB_E(184, "get_user fail");
++			return -EFAULT;
++		}
++		if (buf_size > 0xa00000) {
++			LB_E(188, "buf_size %lu too large", buf_size);
++			return -EINVAL;
++		}
++		info = kvmalloc(buf_size, GFP_KERNEL);
++		if (!info) {
++			LB_E(193, "alloc app_preread_info err");
++			return -ENOMEM;
++		}
++		if (copy_from_user(info, argp, sizeof(*info))) {
++			LB_E(197, "copy from user fail");
++			kvfree(info);
++			return -EFAULT;
++		}
++		info->app_info.owner.package_name[255] = '\0';
++		info->app_info.is_real_timing = is_real_timing_package(info->app_info.owner.package_name);
++		if (mi_lb_dealwith_preread_info_cmd(info)) {
++			LB_E(206, "lb pre read fail");
++			kvfree(info);
++			return -1;
++		}
++		if (copy_to_user(argp, info, info->preread_info_buf_size)) {
++			LB_E(211, "LB_GET_PREREAD_INFO_SIZE: copy to user fail");
++			ret = -EFAULT;
++		} else {
++			ret = 0;
++		}
++		kvfree(info);
++		break;
++	case 0xc1084c01 + 16:
++		if (copy_from_user(&owner, argp, sizeof(owner))) {
++			LB_E(261, "copy from user fail");
++			return -EFAULT;
++		}
++		owner.package_name[255] = '\0';
++		ret = mi_lb_dealwith_pte_preread_cmd(&owner);
++		if (ret)
++			LB_E(267, "lb pte preread fail");
++		break;
++	case 0xc1084c01 + 15:
++		if (copy_from_user(&owner, argp, sizeof(owner))) {
++			LB_E(251, "copy from user fail");
++			return -EFAULT;
++		}
++		owner.package_name[255] = '\0';
++		ret = mi_lb_dealwith_pte_snapshot_cmd(&owner);
++		if (ret)
++			LB_E(257, "lb pte snapshot fail");
++		break;
++	case 0x80044c14:
++		version = 0x30000;
++		if (copy_to_user(argp, &version, sizeof(version))) {
++			LB_E(284, "LB_GET_VERSION: copy to user fail");
++			return -EFAULT;
++		}
++		LB_I(288, "iorap version %u.%u.%u", 3, 0, 0);
++		break;
++	default:
++		LB_E(292, "unknown cmd, cmd is %u", cmd);
++		ret = -ENOIOCTLCMD;
++		break;
++	}
++	return ret;
++}
++
++static const struct file_operations lb_fops = {
++	.owner = THIS_MODULE,
++	.unlocked_ioctl = mi_lb_ioctl,
++	.compat_ioctl = mi_lb_ioctl,
++};
++
++static inline int mi_lb_chrdev_register(void)
++{
++	struct class *cls;
++	long err;
++
++	memset(&g_lb_data, 0, sizeof(g_lb_data));	/* stock zeroes the state at the start of the chrdev registration */
++	LB_D(313, "enter");
++	g_lb_data.major = __register_chrdev(0, 0, 256, "iorap_dev", &lb_fops);
++	if (g_lb_data.major < 0) {
++		LB_E(317, "register chrdev fail\n");
++		return -ENXIO;
++	}
++	g_lb_data.cls = cls = class_create("iorap");
++	if (IS_ERR_OR_NULL(cls)) {
++		LB_E(322, "class create fail");
++		err = PTR_ERR(g_lb_data.cls);
++		goto unreg;
++	}
++	g_lb_data.dev = device_create(cls, NULL, MKDEV(g_lb_data.major, 0), NULL, "iorap_dev");
++	if (IS_ERR_OR_NULL(g_lb_data.dev)) {
++		LB_E(330, "device create fail");
++		class_destroy(g_lb_data.cls);
++		err = PTR_ERR(g_lb_data.dev);
++		goto unreg;
++	}
++	dev_set_drvdata(g_lb_data.dev, &g_lb_data);
++	LB_D(339, "exit");
++	return 0;
++unreg:
++	__unregister_chrdev(g_lb_data.major, 0, 256, "iorap_dev");
++	return err;
++}
++
++static inline int mi_lb_register_hooks(void)
++{
++	int ret;
++
++	ret = register_trace_android_vh_filemap_read(mi_lb_page_collect_on_readfile, NULL);
++	if (ret) {
++		LB_E(92, "register hook mi_lb_page_collect_on_readfile failed");
++		return ret;
++	}
++	ret = register_trace_android_vh_filemap_map_pages(mi_lb_page_collect_on_pagefault, NULL);
++	if (ret) {
++		LB_E(99, "register hook mi_lb_page_collect_on_pagefault failed");
++		unregister_trace_android_vh_filemap_read(mi_lb_page_collect_on_readfile, NULL);
++		return ret;
++	}
++	ret = register_trace_android_vh_do_async_mmap_readahead(mi_lb_skip_async_mmap_readahead, NULL);
++	if (ret)
++		LB_E(106, "register hook mi_lb_page_collect_on_pagefault failed");
++	ret = register_trace_android_vh_ra_tuning_max_page(adjust_readahead, NULL);
++	if (ret)
++		LB_E(111, "register_trace_android_vh_ra_tuning_max_page failed! ret=%d\n", ret);
++	ret = register_trace_android_vh_tune_mmap_readaround(adjust_readaround, NULL);
++	if (ret)
++		LB_E(116, "register_trace_android_vh_tune_mmap_readaround failed! ret=%d\n", ret);
++	ret = register_trace_android_vh_should_fault_around(should_skip_fault_around, NULL);
++	if (ret)
++		LB_E(121, "register_trace_android_vh_should_fault_around failed! ret=%d\n", ret);
++	return 0;
++}
++
++static int __init mi_lb_init(void)
++{
++	int ret;
++
++	ret = mi_lb_chrdev_register();
++	if (!ret) {
++		ret = mi_lb_init_manager();
++		if (!ret) {
++			ret = mi_lb_register_hooks();
++			if (ret)
++				mi_lb_exit_manager();
++		}
++		if (ret)
++			lb_chrdev_unregister();
++	}
++	if (ret) {
++		LB_E(392, "lb_cold_init failed\n");
++		return ret;
++	}
++	ret = lb_hot_init();
++	if (ret) {
++		LB_E(397, "lb_cold_init failed\n");
++		lb_cold_exit();
++		return ret;
++	}
++	ret = mi_lb_dbg_init();
++	if (ret) {
++		LB_E(403, "dbg init failed\n");
++		lb_hot_exit();
++		lb_cold_exit();
++		return ret;
++	}
++	return 0;
++}
++
++static void __exit mi_lb_exit(void)
++{
++	lb_hot_exit();
++	lb_cold_exit();
++}
++
++module_init(mi_lb_init);
++module_exit(mi_lb_exit);
++MODULE_LICENSE("GPL v2");
++/* @@END@@ */
+diff --git a/drivers/xiaomi/lb/lb_pkg.c b/drivers/xiaomi/lb/lb_pkg.c
+new file mode 100644
+index 0000000..5bb6e9f
+--- /dev/null
++++ b/drivers/xiaomi/lb/lb_pkg.c
+@@ -0,0 +1,133 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Reconstructed from the stock lb.ko by reverse engineering; not original source. (package list) */
++#include "lb.h"
++
++/* the file-sequential and the real-timing packages live in two separate lists, each with its own mutex */
++#define LB_SELECT_LIST(is_rt, lock, head)						\
++	do {										\
++		(lock) = (is_rt) ? &g_manager->real_timing_list_lock :			\
++				   &g_manager->file_sequential_list_lock;		\
++		(head) = (is_rt) ? &g_manager->real_timing_list :			\
++				   &g_manager->file_sequential_list;			\
++	} while (0)
++
++noinline bool package_info_put(struct package_info *package)
++{
++	if (atomic_dec_and_test(&package->refcount)) {
++		package_info_do_destroy(package);
++		return true;
++	}
++	return false;
++}
++
++noinline int mi_lb_add_package_info(struct package_info *package)
++{
++	struct package_info *first;
++	struct mutex *lock;
++	struct list_head *head;
++
++	if (!package)
++		return -EINVAL;
++	LB_SELECT_LIST(package->is_real_timing, lock, head);
++	mutex_lock(lock);
++	if (list_empty(head)) {
++		list_add(&package->app_list, head);
++		atomic_inc(&package->refcount);
++	} else {
++		first = list_first_entry(head, struct package_info, app_list);
++		if (first->owner.uid == package->owner.uid &&
++		    !strcmp(first->owner.package_name, package->owner.package_name))
++			goto out;
++		list_add(&package->app_list, head);
++		atomic_inc(&package->refcount);
++	}
++	if (package->is_real_timing)
++		g_manager->nr_real_timing_apps++;
++	else
++		g_manager->nr_file_sequential_apps++;
++out:
++	mutex_unlock(lock);
++	return 0;
++}
++
++noinline struct package_info *mi_lb_get_package_info(struct cmd_app_info *app_info, bool move_to_head)
++{
++	struct package_info *p, *found = NULL;
++	struct mutex *lock;
++	struct list_head *head;
++
++	if (!app_info)
++		return NULL;
++	LB_SELECT_LIST(app_info->is_real_timing, lock, head);
++	mutex_lock(lock);
++	list_for_each_entry(p, head, app_list) {
++		if (p->owner.uid == app_info->owner.uid && !strcmp(p->owner.package_name, app_info->owner.package_name)) {
++			if (move_to_head)
++				list_move(&p->app_list, head);
++			atomic_inc(&p->refcount);
++			found = p;
++			break;
++		}
++	}
++	mutex_unlock(lock);
++	return found;
++}
++
++noinline bool mi_lb_is_in_package_list(struct package_info *package)
++{
++	struct package_info *first;
++	struct mutex *lock;
++	struct list_head *head;
++
++	if (!package)
++		return false;
++	LB_SELECT_LIST(package->is_real_timing, lock, head);
++	mutex_lock(lock);
++	first = list_first_entry(head, struct package_info, app_list);
++	mutex_unlock(lock);
++	return first == package;
++}
++
++noinline struct package_info *mi_lb_get_oldest_package_info(bool is_real_timing)
++{
++	struct package_info *p;
++	struct mutex *lock;
++	struct list_head *head;
++
++	LB_SELECT_LIST(is_real_timing, lock, head);
++	mutex_lock(lock);
++	p = list_last_entry(head, struct package_info, app_list);
++	mutex_unlock(lock);
++	return p;
++}
++
++noinline bool mi_lb_remove_package_info_from_list(struct package_info *package)
++{
++	struct package_info *p;
++	struct mutex *lock;
++	struct list_head *head;
++
++	if (!package)
++		return false;
++	LB_SELECT_LIST(package->is_real_timing, lock, head);
++	mutex_lock(lock);
++	list_for_each_entry(p, head, app_list) {
++		if (p != package)
++			continue;
++		list_del(&package->app_list);
++		if (package->is_real_timing)
++			g_manager->nr_real_timing_apps--;
++		else
++			g_manager->nr_file_sequential_apps--;
++		g_manager->total_memory -= package->mm_size;
++		mutex_unlock(lock);
++		if (atomic_dec_and_test(&package->refcount))
++			package_info_do_destroy(package);
++		return true;
++	}
++	mutex_unlock(lock);
++	return false;
++}
++
++void mi_lb_page_collect_on_readfile(void *data, struct file *file, loff_t pos, size_t size);
++void mi_lb_page_collect_on_pagefault(void *data, struct file *file, pgoff_t orig_start_pgoff, pgoff_t last_pgoff, vm_fault_t ret);
+diff --git a/platform_defconfig b/platform_defconfig
+index d5faf67..e5d258f 100644
+--- a/platform_defconfig
++++ b/platform_defconfig
+@@ -498,0 +499 @@ CONFIG_ONYX_KSHRINK_SLABD=m
++CONFIG_MI_LB=m
