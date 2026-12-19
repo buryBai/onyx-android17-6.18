@@ -14,6 +14,7 @@ from apply_lb import apply_lb, verify_lb
 
 
 COMPACT_SNAPSHOT_FUNCTION = '''def snapshot(workspace, write=False):
+    from contextlib import ExitStack
     port = ROOT / 'port'
     pins = json.loads((port / 'sources.json').read_text())
     common = workspace / 'common'
