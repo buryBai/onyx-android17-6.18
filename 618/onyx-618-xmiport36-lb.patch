@@ -12,10 +12,10 @@ index c56915a..9cec7ed 100644
 +
 diff --git a/drivers/xiaomi/lb/lb.h b/drivers/xiaomi/lb/lb.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..3a9dc43f8d8a20ce7a68d30b3cb5e1006498a322
+index 0000000000000000000000000000000000000000..cb1d20a5fbd5197187b3cc6fc0c281240eaa2cdc
 --- /dev/null
 +++ b/drivers/xiaomi/lb/lb.h
-@@ -0,0 +1,444 @@
+@@ -0,0 +1,446 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/* Reconstructed from the stock lb.ko (Xiaomi 15 "dada", "iorap"/launch booster) by reverse engineering; not original source. */
 +#ifndef LB_H
@@ -64,6 +64,7 @@ index 0000000000000000000000000000000000000000..3a9dc43f8d8a20ce7a68d30b3cb5e100
 +#include <linux/pagemap.h>
 +#include <linux/dcache.h>
 +#include <linux/path.h>
++#include <linux/page-flags.h>
 +
 +
 +/* the stock (LTO) link merges every zero-size lock key into one .bss address: emulate with shared sections */
@@ -389,18 +390,19 @@ index 0000000000000000000000000000000000000000..3a9dc43f8d8a20ce7a68d30b3cb5e100
 +MPS_ASSERT(struct mps_rec, seg_tree, 0x10);
 +MPS_ASSERT(struct mps_rec, rcu, 0x30);
 +MPS_ASSERT(struct mps_rec, rec_lock, 0x40);
-+MPS_ASSERT(struct mps_rec, cur_seg, 0x70);
-+MPS_ASSERT(struct mps_rec, refcount, 0x84);
-+MPS_ASSERT(struct mps_rec, hot, 0x88);
-+MPS_ASSERT(struct mps_rec, list, 0x90);
-+MPS_ASSERT(struct mps_rec, last_jiffies, 0xa0);
-+MPS_ASSERT(struct mps_rec, nr_segs, 0xa8);
-+MPS_ASSERT(struct mps_rec, snap_anon, 0xac);
-+MPS_ASSERT(struct mps_rec, pre_anon, 0xc4);
-+MPS_ASSERT(struct mps_rec, f_d8, 0xd8);
-+MPS_ASSERT(struct mps_rec, interrupted, 0xe0);
-+MPS_ASSERT(struct mps_rec, total_time, 0x120);
-+_Static_assert(sizeof(struct mps_rec) == 0x128, "mps_rec size");
++/* The 6.18 mutex is 8 bytes smaller than the stock lb build. */
++MPS_ASSERT(struct mps_rec, cur_seg, 0x68);
++MPS_ASSERT(struct mps_rec, refcount, 0x7c);
++MPS_ASSERT(struct mps_rec, hot, 0x80);
++MPS_ASSERT(struct mps_rec, list, 0x88);
++MPS_ASSERT(struct mps_rec, last_jiffies, 0x98);
++MPS_ASSERT(struct mps_rec, nr_segs, 0xa0);
++MPS_ASSERT(struct mps_rec, snap_anon, 0xa4);
++MPS_ASSERT(struct mps_rec, pre_anon, 0xbc);
++MPS_ASSERT(struct mps_rec, f_d8, 0xd0);
++MPS_ASSERT(struct mps_rec, interrupted, 0xd8);
++MPS_ASSERT(struct mps_rec, total_time, 0x118);
++_Static_assert(sizeof(struct mps_rec) == 0x120, "mps_rec size");
 +
 +
 +/* ---- globals shared between the translation units ---- */
@@ -462,7 +464,7 @@ index 0000000000000000000000000000000000000000..3a9dc43f8d8a20ce7a68d30b3cb5e100
 +#endif
 diff --git a/drivers/xiaomi/lb/lb_cold.c b/drivers/xiaomi/lb/lb_cold.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..7c03f732fc074540cf8ae56b294e0f667702954c
+index 0000000000000000000000000000000000000000..894c80dfc7ebb1cb455f494dba67116b73425d2c
 --- /dev/null
 +++ b/drivers/xiaomi/lb/lb_cold.c
 @@ -0,0 +1,1400 @@
@@ -956,7 +958,7 @@ index 0000000000000000000000000000000000000000..7c03f732fc074540cf8ae56b294e0f66
 +	info->collect_num = 0;
 +	info->dev = file->f_inode->i_sb->s_dev;
 +	info->ino = file->f_inode->i_ino;
-+	info->mtime = file->f_inode->i_mtime;
++	info->mtime = inode_get_mtime(file->f_inode);
 +	info->ref = 3;
 +	size = min_t(loff_t, i_size_read(file->f_inode), 1UL << 31);
 +	info->nr_pages = (size + 0xfff) >> 12;
@@ -1000,7 +1002,7 @@ index 0000000000000000000000000000000000000000..7c03f732fc074540cf8ae56b294e0f66
 +				info->is_collected = true;
 +				*pinfo = info;
 +				inode = file->f_inode;
-+				if (info->ino != inode->i_ino || inode->i_mtime.tv_sec != info->mtime.tv_sec) {
++				if (info->ino != inode->i_ino || inode_get_mtime(inode).tv_sec != info->mtime.tv_sec) {
 +					if (file_sequential_launch_reset_fileinfo(info, file))
 +						return -1;
 +				}
@@ -1052,7 +1054,7 @@ index 0000000000000000000000000000000000000000..7c03f732fc074540cf8ae56b294e0f66
 +	info->collect_num = 0;
 +	info->dev = file->f_inode->i_sb->s_dev;
 +	info->ino = file->f_inode->i_ino;
-+	info->mtime = file->f_inode->i_mtime;
++	info->mtime = inode_get_mtime(file->f_inode);
 +	info->is_moved = true;
 +	info->is_collected = true;
 +	info->ref = 3;
@@ -1099,7 +1101,7 @@ index 0000000000000000000000000000000000000000..7c03f732fc074540cf8ae56b294e0f66
 +	return k < g_manager->nr_files;
 +}
 +
-+noinline void file_sequential_free_one_fileinfo(struct package_info *package, struct file_info *file_entry)
++static noinline void file_sequential_free_one_fileinfo(struct package_info *package, struct file_info *file_entry)
 +{
 +	list_del(&file_entry->list);
 +	package->file_num--;
@@ -1145,7 +1147,7 @@ index 0000000000000000000000000000000000000000..7c03f732fc074540cf8ae56b294e0f66
 +	node->dev = collect_info->file->f_inode->i_sb->s_dev;
 +	node->ino = collect_info->file->f_inode->i_ino;
 +	memcpy(node->path, path, node->path_len);	/* G55a: stock reloads path_len after kzalloc (FORTIFY compares it with the allocation size) */
-+	node->i_mtime = collect_info->file->f_inode->i_mtime.tv_sec;
++	node->i_mtime = inode_get_mtime(collect_info->file->f_inode).tv_sec;
 +	INIT_LIST_HEAD(&node->file_head);
 +	if (g_file_page_reclaim_supported && package->is_file_page_reclaimed && strstr(node->path, package->owner.package_name))
 +		node->is_dex_file = true;
@@ -1868,10 +1870,10 @@ index 0000000000000000000000000000000000000000..7c03f732fc074540cf8ae56b294e0f66
 +}
 diff --git a/drivers/xiaomi/lb/lb_hot.c b/drivers/xiaomi/lb/lb_hot.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..e8db8007f8a3a795a9df1c189733aa6a4189ab2f
+index 0000000000000000000000000000000000000000..5e987fea139efe30477378f56cbfb63e3c9f1f4a
 --- /dev/null
 +++ b/drivers/xiaomi/lb/lb_hot.c
-@@ -0,0 +1,642 @@
+@@ -0,0 +1,646 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/* Reconstructed from the stock lb.ko by reverse engineering; not original source. (hot pte snapshot/preread) */
 +/* the stock build keeps xa_insert() (a header inline) out of line: provide a noinline copy below */
@@ -2010,7 +2012,7 @@ index 0000000000000000000000000000000000000000..e8db8007f8a3a795a9df1c189733aa6a
 +	atomic_set(&g_hot_mps.nr_alloc_segs, 0);
 +	atomic_set(&g_hot_mps.nr_alloc_mps_recs, 0);
 +	g_hot_mps.stat.min_swapin_time = LLONG_MAX;
-+	register_trace_android_vh_mmput_mm(mps_rec_mmput_hook, NULL);
++	register_trace_android_vh_mmput(mps_rec_mmput_hook, NULL);
 +	return 0;
 +}
 +
@@ -2019,7 +2021,7 @@ index 0000000000000000000000000000000000000000..e8db8007f8a3a795a9df1c189733aa6a
 +	struct mps_rec *rec, *next;
 +
 +	LB_I(869, "exit");
-+	unregister_trace_android_vh_mmput_mm(mps_rec_mmput_hook, NULL);
++	unregister_trace_android_vh_mmput(mps_rec_mmput_hook, NULL);
 +	spin_lock(&g_hot_mps.lock);
 +	list_for_each_entry_safe(rec, next, &g_hot_mps.rec_list, list)
 +		mps_unlink_rec_locked(rec->mm);
@@ -2192,7 +2194,7 @@ index 0000000000000000000000000000000000000000..e8db8007f8a3a795a9df1c189733aa6a
 +	int nr = 0;
 +	int huge = pmd_trans_huge(*pmd);
 +
-+	if (pmd_devmap(*pmd) || huge)
++	if (huge)
 +		return 0;
 +	file = vma->vm_file;
 +	if (!g_pte_anon_swapin_enable && !file)
@@ -2214,10 +2216,10 @@ index 0000000000000000000000000000000000000000..e8db8007f8a3a795a9df1c189733aa6a
 +		page = vm_normal_page(vma, addr, ptent);
 +		if (!page)
 +			continue;
-+		if (PageActive(page)) {
++		if (folio_test_active(page_folio(page))) {
 +			rec->f_b4++;
 +		} else {
-+			bool referenced = PageReferenced(page);
++			bool referenced = folio_test_referenced(page_folio(page));
 +
 +			if (!pte_young(ptent)) {
 +				if (referenced)
@@ -2380,8 +2382,12 @@ index 0000000000000000000000000000000000000000..e8db8007f8a3a795a9df1c189733aa6a
 +			if (!skip) {
 +				if (vma->vm_end < vend)
 +					vend = vma->vm_end;
-+				if (vma->vm_file && get_file_rcu(vma->vm_file)) {
-+					file = vma->vm_file;
++				if (vma->vm_file) {
++					rcu_read_lock();
++					file = get_file_rcu(&vma->vm_file);
++					rcu_read_unlock();
++				}
++				if (file) {
 +					off = (addr - vma->vm_start) + (vma->vm_pgoff << 12);
 +				} else if (!keep) {
 +					rec->swapin_start = ktime_get() / 1000;
@@ -2516,7 +2522,7 @@ index 0000000000000000000000000000000000000000..e8db8007f8a3a795a9df1c189733aa6a
 +}
 diff --git a/drivers/xiaomi/lb/lb_main.c b/drivers/xiaomi/lb/lb_main.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..6b6349ef42f061e9f8ff9d45e93c724f8f4b998f
+index 0000000000000000000000000000000000000000..7658dabfea9ee040c0e4a670db91da2214f0aab0
 --- /dev/null
 +++ b/drivers/xiaomi/lb/lb_main.c
 @@ -0,0 +1,396 @@
@@ -2524,7 +2530,7 @@ index 0000000000000000000000000000000000000000..6b6349ef42f061e9f8ff9d45e93c724f
 +/* Reconstructed from the stock lb.ko by reverse engineering; not original source. (module glue, ioctl, init) */
 +#include "lb.h"
 +
-+MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
++MODULE_IMPORT_NS("VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");
 +
 +/* ---- module parameters / globals ---- */
 +int g_lb_msg_level = 3;
@@ -2633,7 +2639,7 @@ index 0000000000000000000000000000000000000000..6b6349ef42f061e9f8ff9d45e93c724f
 +static void lb_cold_exit(void)
 +{
 +	unregister_trace_android_vh_filemap_read(mi_lb_page_collect_on_readfile, NULL);
-+	unregister_trace_android_vh_filemap_map_pages_range(mi_lb_page_collect_on_pagefault, NULL);
++	unregister_trace_android_vh_filemap_map_pages(mi_lb_page_collect_on_pagefault, NULL);
 +	unregister_trace_android_vh_do_async_mmap_readahead(mi_lb_skip_async_mmap_readahead, NULL);
 +	unregister_trace_android_vh_should_fault_around(should_skip_fault_around, NULL);
 +	unregister_trace_android_vh_ra_tuning_max_page(adjust_readahead, NULL);
@@ -2850,7 +2856,7 @@ index 0000000000000000000000000000000000000000..6b6349ef42f061e9f8ff9d45e93c724f
 +		LB_E(92, "register hook mi_lb_page_collect_on_readfile failed");
 +		return ret;
 +	}
-+	ret = register_trace_android_vh_filemap_map_pages_range(mi_lb_page_collect_on_pagefault, NULL);
++	ret = register_trace_android_vh_filemap_map_pages(mi_lb_page_collect_on_pagefault, NULL);
 +	if (ret) {
 +		LB_E(99, "register hook mi_lb_page_collect_on_pagefault failed");
 +		unregister_trace_android_vh_filemap_read(mi_lb_page_collect_on_readfile, NULL);
