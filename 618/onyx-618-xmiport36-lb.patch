@@ -1,8 +1,11 @@
 diff --git a/Kconfig b/Kconfig
-index c56915a..9cec7ed 100644
+index c56915a44badfb32e6c1d416afaee05d13d4771d..9cec7edb2d7fa61594394c05a4ae6f05fc0d3b7a 100644
 --- a/Kconfig
 +++ b/Kconfig
-@@ -1648,0 +1649,7 @@ config ONYX_KSHRINK_SLABD
+@@ -1646,3 +1646,10 @@ config ONYX_KSHRINK_SLABD
+ 	  Defer eligible slab reclaim to a single freezable worker.
+ 	  Keep synchronous reclaim available under memory pressure.
+ 
 +config MI_LB
 +	tristate "Xiaomi launch booster"
 +	depends on ANDROID_VENDOR_HOOKS && MMU
@@ -12,10 +15,10 @@ index c56915a..9cec7ed 100644
 +
 diff --git a/drivers/xiaomi/lb/lb.h b/drivers/xiaomi/lb/lb.h
 new file mode 100644
-index 0000000..2a43d91
+index 0000000000000000000000000000000000000000..3a9dc43f8d8a20ce7a68d30b3cb5e1006498a322
 --- /dev/null
 +++ b/drivers/xiaomi/lb/lb.h
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,444 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/* Reconstructed from the stock lb.ko (Xiaomi 15 "dada", "iorap"/launch booster) by reverse engineering; not original source. */
 +#ifndef LB_H
@@ -356,25 +359,26 @@ index 0000000..2a43d91
 +_Static_assert(sizeof(struct lb_app_preread_info) == 0x130, "preread_info size");
 +_Static_assert(sizeof(struct cmd_app_info) == 0x10c, "cmd_app_info size");
 +MPS_ASSERT(struct lb_manager, file_sequential_list_lock, 8);
-+MPS_ASSERT(struct lb_manager, real_timing_list_lock, 0x38);
-+MPS_ASSERT(struct lb_manager, compiler_thread, 0x68);
-+MPS_ASSERT(struct lb_manager, path_buf, 0x70);
-+MPS_ASSERT(struct lb_manager, file_sequential_list, 0x1070);
-+MPS_ASSERT(struct lb_manager, real_timing_list, 0x1080);
-+MPS_ASSERT(struct lb_manager, files, 0x1090);
-+MPS_ASSERT(struct lb_manager, nr_files, 0xd090);
-+MPS_ASSERT(struct lb_manager, records, 0xd098);
-+MPS_ASSERT(struct lb_manager, nr_records, 0xd0a0);
-+MPS_ASSERT(struct lb_manager, extra_records, 0xd0a8);
-+MPS_ASSERT(struct lb_manager, nr_extra_records, 0xd0b0);
-+MPS_ASSERT(struct lb_manager, compiler_wait, 0xd0b8);
-+MPS_ASSERT(struct lb_manager, compiler_lock, 0xd0d0);
-+MPS_ASSERT(struct lb_manager, clear_lock, 0xd100);
-+MPS_ASSERT(struct lb_manager, compiler_work, 0xd130);
-+MPS_ASSERT(struct lb_manager, compiler_work.timer, 0xd160);
-+MPS_ASSERT(struct lb_manager, total_memory, 0xd1b8);
-+MPS_ASSERT(struct lb_manager, nr_real_timing_apps, 0xd1c8);
-+_Static_assert(sizeof(struct lb_manager) == 0xd1d0, "manager size");
++/* 6.18 uses the compact lockdep and workqueue layouts from this build. */
++MPS_ASSERT(struct lb_manager, real_timing_list_lock, 0x30);
++MPS_ASSERT(struct lb_manager, compiler_thread, 0x58);
++MPS_ASSERT(struct lb_manager, path_buf, 0x60);
++MPS_ASSERT(struct lb_manager, file_sequential_list, 0x1060);
++MPS_ASSERT(struct lb_manager, real_timing_list, 0x1070);
++MPS_ASSERT(struct lb_manager, files, 0x1080);
++MPS_ASSERT(struct lb_manager, nr_files, 0xd080);
++MPS_ASSERT(struct lb_manager, records, 0xd088);
++MPS_ASSERT(struct lb_manager, nr_records, 0xd090);
++MPS_ASSERT(struct lb_manager, extra_records, 0xd098);
++MPS_ASSERT(struct lb_manager, nr_extra_records, 0xd0a0);
++MPS_ASSERT(struct lb_manager, compiler_wait, 0xd0a8);
++MPS_ASSERT(struct lb_manager, compiler_lock, 0xd0c0);
++MPS_ASSERT(struct lb_manager, clear_lock, 0xd0e8);
++MPS_ASSERT(struct lb_manager, compiler_work, 0xd110);
++MPS_ASSERT(struct lb_manager, compiler_work.timer, 0xd130);
++MPS_ASSERT(struct lb_manager, total_memory, 0xd178);
++MPS_ASSERT(struct lb_manager, nr_real_timing_apps, 0xd188);
++_Static_assert(sizeof(struct lb_manager) == 0xd190, "manager size");
 +MPS_ASSERT(struct lb_hot_mps, seg_cachep, 0x10);
 +MPS_ASSERT(struct lb_hot_mps, rec_list, 0x18);
 +MPS_ASSERT(struct lb_hot_mps, rec_tree, 0x28);
@@ -461,7 +465,7 @@ index 0000000..2a43d91
 +#endif
 diff --git a/drivers/xiaomi/lb/lb_cold.c b/drivers/xiaomi/lb/lb_cold.c
 new file mode 100644
-index 0000000..7c03f73
+index 0000000000000000000000000000000000000000..7c03f732fc074540cf8ae56b294e0f667702954c
 --- /dev/null
 +++ b/drivers/xiaomi/lb/lb_cold.c
 @@ -0,0 +1,1400 @@
@@ -1867,7 +1871,7 @@ index 0000000..7c03f73
 +}
 diff --git a/drivers/xiaomi/lb/lb_hot.c b/drivers/xiaomi/lb/lb_hot.c
 new file mode 100644
-index 0000000..e8db800
+index 0000000000000000000000000000000000000000..e8db8007f8a3a795a9df1c189733aa6a4189ab2f
 --- /dev/null
 +++ b/drivers/xiaomi/lb/lb_hot.c
 @@ -0,0 +1,642 @@
@@ -2515,7 +2519,7 @@ index 0000000..e8db800
 +}
 diff --git a/drivers/xiaomi/lb/lb_main.c b/drivers/xiaomi/lb/lb_main.c
 new file mode 100644
-index 0000000..cf549ad
+index 0000000000000000000000000000000000000000..6b6349ef42f061e9f8ff9d45e93c724f8f4b998f
 --- /dev/null
 +++ b/drivers/xiaomi/lb/lb_main.c
 @@ -0,0 +1,396 @@
@@ -2632,7 +2636,7 @@ index 0000000..cf549ad
 +static void lb_cold_exit(void)
 +{
 +	unregister_trace_android_vh_filemap_read(mi_lb_page_collect_on_readfile, NULL);
-+	unregister_trace_android_vh_filemap_map_pages(mi_lb_page_collect_on_pagefault, NULL);
++	unregister_trace_android_vh_filemap_map_pages_range(mi_lb_page_collect_on_pagefault, NULL);
 +	unregister_trace_android_vh_do_async_mmap_readahead(mi_lb_skip_async_mmap_readahead, NULL);
 +	unregister_trace_android_vh_should_fault_around(should_skip_fault_around, NULL);
 +	unregister_trace_android_vh_ra_tuning_max_page(adjust_readahead, NULL);
@@ -2849,7 +2853,7 @@ index 0000000..cf549ad
 +		LB_E(92, "register hook mi_lb_page_collect_on_readfile failed");
 +		return ret;
 +	}
-+	ret = register_trace_android_vh_filemap_map_pages(mi_lb_page_collect_on_pagefault, NULL);
++	ret = register_trace_android_vh_filemap_map_pages_range(mi_lb_page_collect_on_pagefault, NULL);
 +	if (ret) {
 +		LB_E(99, "register hook mi_lb_page_collect_on_pagefault failed");
 +		unregister_trace_android_vh_filemap_read(mi_lb_page_collect_on_readfile, NULL);
@@ -2917,7 +2921,7 @@ index 0000000..cf549ad
 +/* @@END@@ */
 diff --git a/drivers/xiaomi/lb/lb_pkg.c b/drivers/xiaomi/lb/lb_pkg.c
 new file mode 100644
-index 0000000..5bb6e9f
+index 0000000000000000000000000000000000000000..5bb6e9fbcdacd17c1272a761365c3815f4529833
 --- /dev/null
 +++ b/drivers/xiaomi/lb/lb_pkg.c
 @@ -0,0 +1,133 @@
@@ -3055,8 +3059,11 @@ index 0000000..5bb6e9f
 +void mi_lb_page_collect_on_readfile(void *data, struct file *file, loff_t pos, size_t size);
 +void mi_lb_page_collect_on_pagefault(void *data, struct file *file, pgoff_t orig_start_pgoff, pgoff_t last_pgoff, vm_fault_t ret);
 diff --git a/platform_defconfig b/platform_defconfig
-index d5faf67..e5d258f 100644
+index d5faf67340da1ce76f28612709619261bd081d88..e5d258f6fc8850aaa125d6401275a79d4131c87e 100644
 --- a/platform_defconfig
 +++ b/platform_defconfig
-@@ -498,0 +499 @@ CONFIG_ONYX_KSHRINK_SLABD=m
+@@ -496,3 +496,4 @@ CONFIG_ONYX_MTDOOPS=m
+ CONFIG_ONYX_HARDWAREINFO=m
+ CONFIG_ONYX_IO_MONITOR=m
+ CONFIG_ONYX_KSHRINK_SLABD=m
 +CONFIG_MI_LB=m
