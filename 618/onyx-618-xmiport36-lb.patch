@@ -1,21 +1,21 @@
 diff --git a/Kconfig b/Kconfig
-index c56915a..9cec7ed 100644
+index 20444cf..a770d14 100644
 --- a/Kconfig
 +++ b/Kconfig
-@@ -1648,0 +1649,7 @@ config ONYX_KSHRINK_SLABD
+@@ -1647,0 +1648,7 @@ config ONYX_KSHRINK_SLABD
++
 +config MI_LB
 +	tristate "Xiaomi launch booster"
 +	depends on ANDROID_VENDOR_HOOKS && MMU
 +	default m
 +	help
 +	  Xiaomi launch booster page-cache and PTE pre-read support.
-+
 diff --git a/drivers/xiaomi/lb/lb.h b/drivers/xiaomi/lb/lb.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..218ba165043bfd5042d69a2a673bae0a0ecbf90f
+index 0000000000000000000000000000000000000000..335aad954e6d449c1ba49230f840081b0b39c71a
 --- /dev/null
 +++ b/drivers/xiaomi/lb/lb.h
-@@ -0,0 +1,446 @@
+@@ -0,0 +1,447 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/* Reconstructed from the stock lb.ko (Xiaomi 15 "dada", "iorap"/launch booster) by reverse engineering; not original source. */
 +#ifndef LB_H
@@ -452,6 +452,7 @@ index 0000000000000000000000000000000000000000..218ba165043bfd5042d69a2a673bae0a
 +int mi_lb_exit_manager(void);
 +int mi_lb_init_manager(void);
 +int mi_lb_dbg_init(void);
++void mi_lb_dbg_exit(void);
 +int lb_hot_init(void);
 +void lb_hot_exit(void);
 +void mi_lb_page_collect_on_readfile(void *data, struct file *file, loff_t pos, size_t size);
@@ -464,10 +465,10 @@ index 0000000000000000000000000000000000000000..218ba165043bfd5042d69a2a673bae0a
 +#endif
 diff --git a/drivers/xiaomi/lb/lb_cold.c b/drivers/xiaomi/lb/lb_cold.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..b5ad912607423f8b31ff058d9df986e407f1632b
+index 0000000000000000000000000000000000000000..e7f85fa332ba58f5cef71dd75e705301e992b979
 --- /dev/null
 +++ b/drivers/xiaomi/lb/lb_cold.c
-@@ -0,0 +1,1400 @@
+@@ -0,0 +1,1426 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/* Reconstructed from the stock lb.ko (OS4) by reverse engineering; not original source. (cold start record/preread, real timing) */
 +#include "lb.h"
@@ -566,7 +567,7 @@ index 0000000000000000000000000000000000000000..b5ad912607423f8b31ff058d9df986e4
 +
 +void mi_lb_page_collect_on_pagefault(void *data, struct file *file, pgoff_t orig_start_pgoff, pgoff_t first_pgoff, pgoff_t last_pgoff, vm_fault_t ret)
 +{
-+	if (last_pgoff != orig_start_pgoff)
++	if (last_pgoff > orig_start_pgoff)
 +		mi_lb_pagecache_collect(file, orig_start_pgoff, last_pgoff - orig_start_pgoff + 1, true);
 +}
 +
@@ -695,6 +696,7 @@ index 0000000000000000000000000000000000000000..b5ad912607423f8b31ff058d9df986e4
 +		LB_E(440, "alloc package info fail");
 +		return NULL;
 +	}
++	INIT_LIST_HEAD(&package->app_list);
 +	package->mm_size = sizeof(*package);
 +	package->is_cleared = false;
 +	package->is_real_timing = true;
@@ -724,6 +726,7 @@ index 0000000000000000000000000000000000000000..b5ad912607423f8b31ff058d9df986e4
 +	INIT_LIST_HEAD(&package->file_infos);
 +	package->is_real_timing = false;
 +	package->file_num = 0;
++	INIT_LIST_HEAD(&package->app_list);
 +	package->mm_size = sizeof(*package);
 +	g_manager->total_memory += sizeof(*package);
 +	package->is_cleared = false;
@@ -847,8 +850,7 @@ index 0000000000000000000000000000000000000000..b5ad912607423f8b31ff058d9df986e4
 +
 +static void mi_lb_do_compile(struct work_struct *work)
 +{
-+	if (g_active_package.package)
-+		LB_D(366, "timeout 2s, wake up all %s", g_active_package.package->owner.package_name);
++	LB_D(366, "collection timeout");
 +	wake_up_all(&g_manager->compiler_wait);
 +}
 +
@@ -1535,7 +1537,19 @@ index 0000000000000000000000000000000000000000..b5ad912607423f8b31ff058d9df986e4
 +noinline int mi_lb_exit_manager(void)
 +{
 +	if (g_manager) {
++		cancel_delayed_work_sync(&g_manager->compiler_work);
 +		kthread_stop(g_manager->compiler_thread);
++		/* All entry points have been drained. Drop the active and cached packages. */
++		if (g_active_package.package) {
++			package_info_put(g_active_package.package);
++			g_active_package.package = NULL;
++		}
++		while (!list_empty(&g_manager->real_timing_list))
++			package_info_do_destroy(list_first_entry(&g_manager->real_timing_list,
++								struct package_info, app_list));
++		while (!list_empty(&g_manager->file_sequential_list))
++			package_info_do_destroy(list_first_entry(&g_manager->file_sequential_list,
++								struct package_info, app_list));
 +		mi_lb_record_buf_clear();
 +		if (g_manager->records)
 +			kvfree(g_manager->records);
@@ -1673,8 +1687,10 @@ index 0000000000000000000000000000000000000000..b5ad912607423f8b31ff058d9df986e4
 +
 +	if (package->is_real_timing) {
 +		mutex_lock(&g_manager->real_timing_list_lock);
-+		list_del(&package->app_list);
-+		g_manager->nr_real_timing_apps--;
++		if (!list_empty(&package->app_list)) {
++			list_del_init(&package->app_list);
++			g_manager->nr_real_timing_apps--;
++		}
 +		g_manager->total_memory -= package->mm_size;
 +		if (package->ranges)
 +			kvfree(package->ranges);
@@ -1693,8 +1709,10 @@ index 0000000000000000000000000000000000000000..b5ad912607423f8b31ff058d9df986e4
 +		return true;
 +	}
 +	mutex_lock(&g_manager->file_sequential_list_lock);
-+	list_del(&package->app_list);
-+	g_manager->nr_file_sequential_apps--;
++	if (!list_empty(&package->app_list)) {
++		list_del_init(&package->app_list);
++		g_manager->nr_file_sequential_apps--;
++	}
 +	g_manager->total_memory -= package->mm_size;
 +	mutex_unlock(&g_manager->file_sequential_list_lock);
 +	list_for_each_entry_safe(f, tmp, &package->file_infos, list) {
@@ -1837,6 +1855,8 @@ index 0000000000000000000000000000000000000000..b5ad912607423f8b31ff058d9df986e4
 +	.proc_release = single_release,
 +};
 +
++static struct proc_dir_entry *lb_proc_dir;
++
 +static inline int mi_lb_create_proc(void)
 +{
 +	struct proc_dir_entry *dir;
@@ -1857,7 +1877,14 @@ index 0000000000000000000000000000000000000000..b5ad912607423f8b31ff058d9df986e4
 +		LB_E(185, "proc_create lb_hot_collect failed\n");
 +		return -ENOMEM;
 +	}
++	lb_proc_dir = dir;
 +	return 0;
++}
++
++void mi_lb_dbg_exit(void)
++{
++	proc_remove(lb_proc_dir);
++	lb_proc_dir = NULL;
 +}
 +
 +noinline int mi_lb_dbg_init(void)
@@ -1870,10 +1897,10 @@ index 0000000000000000000000000000000000000000..b5ad912607423f8b31ff058d9df986e4
 +}
 diff --git a/drivers/xiaomi/lb/lb_hot.c b/drivers/xiaomi/lb/lb_hot.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..5e987fea139efe30477378f56cbfb63e3c9f1f4a
+index 0000000000000000000000000000000000000000..8701919ac02be4ef9937af9806cbe0a36ebc9c2f
 --- /dev/null
 +++ b/drivers/xiaomi/lb/lb_hot.c
-@@ -0,0 +1,646 @@
+@@ -0,0 +1,653 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/* Reconstructed from the stock lb.ko by reverse engineering; not original source. (hot pte snapshot/preread) */
 +/* the stock build keeps xa_insert() (a header inline) out of line: provide a noinline copy below */
@@ -2002,18 +2029,23 @@ index 0000000000000000000000000000000000000000..5e987fea139efe30477378f56cbfb63e
 +
 +noinline int lb_hot_init(void)
 +{
++	int ret;
++
 +	LB_I(860, "init");
 +	memset(&g_hot_mps, 0, sizeof(g_hot_mps));
 +	g_hot_mps.seg_cachep = kmem_cache_create("pte_segment", sizeof(struct pte_segment), 8, SLAB_ACCOUNT, NULL);
 +	if (!g_hot_mps.seg_cachep)
 +		return -ENOMEM;
++	spin_lock_init(&g_hot_mps.lock);
 +	INIT_LIST_HEAD(&g_hot_mps.rec_list);
 +	xa_init(&g_hot_mps.rec_tree);
 +	atomic_set(&g_hot_mps.nr_alloc_segs, 0);
 +	atomic_set(&g_hot_mps.nr_alloc_mps_recs, 0);
 +	g_hot_mps.stat.min_swapin_time = LLONG_MAX;
-+	register_trace_android_vh_mmput(mps_rec_mmput_hook, NULL);
-+	return 0;
++	ret = register_trace_android_vh_mmput(mps_rec_mmput_hook, NULL);
++	if (ret)
++		kmem_cache_destroy(g_hot_mps.seg_cachep);
++	return ret;
 +}
 +
 +noinline void lb_hot_exit(void)
@@ -2022,10 +2054,12 @@ index 0000000000000000000000000000000000000000..5e987fea139efe30477378f56cbfb63e
 +
 +	LB_I(869, "exit");
 +	unregister_trace_android_vh_mmput(mps_rec_mmput_hook, NULL);
++	tracepoint_synchronize_unregister();
 +	spin_lock(&g_hot_mps.lock);
 +	list_for_each_entry_safe(rec, next, &g_hot_mps.rec_list, list)
 +		mps_unlink_rec_locked(rec->mm);
 +	spin_unlock(&g_hot_mps.lock);
++	xa_destroy(&g_hot_mps.rec_tree);
 +	rcu_barrier();
 +	kmem_cache_destroy(g_hot_mps.seg_cachep);
 +}
@@ -2042,7 +2076,7 @@ index 0000000000000000000000000000000000000000..5e987fea139efe30477378f56cbfb63e
 +	int err;
 +
 +	spin_lock(&hot->lock);
-+	if (g_hot_mps.nr_snapshot > g_pte_max_active_apps - 1) {
++	if (!list_empty(&g_hot_mps.rec_list) && g_hot_mps.nr_snapshot >= g_pte_max_active_apps) {
 +		struct mps_rec *oldest = list_last_entry(&g_hot_mps.rec_list, struct mps_rec, list);
 +
 +		LB_D(218, "shrink app, uid: %u, pid: %u", oldest->uid, oldest->tgid);
@@ -2522,10 +2556,10 @@ index 0000000000000000000000000000000000000000..5e987fea139efe30477378f56cbfb63e
 +}
 diff --git a/drivers/xiaomi/lb/lb_main.c b/drivers/xiaomi/lb/lb_main.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..7658dabfea9ee040c0e4a670db91da2214f0aab0
+index 0000000000000000000000000000000000000000..cb3dcde4e7ec1567a1bef713eba1384b8455f218
 --- /dev/null
 +++ b/drivers/xiaomi/lb/lb_main.c
-@@ -0,0 +1,396 @@
+@@ -0,0 +1,402 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/* Reconstructed from the stock lb.ko by reverse engineering; not original source. (module glue, ioctl, init) */
 +#include "lb.h"
@@ -2634,18 +2668,6 @@ index 0000000000000000000000000000000000000000..7658dabfea9ee040c0e4a670db91da22
 +		class_destroy(g_lb_data.cls);
 +	if (g_lb_data.major >= 1)
 +		__unregister_chrdev(g_lb_data.major, 0, 256, "iorap_dev");
-+}
-+
-+static void lb_cold_exit(void)
-+{
-+	unregister_trace_android_vh_filemap_read(mi_lb_page_collect_on_readfile, NULL);
-+	unregister_trace_android_vh_filemap_map_pages(mi_lb_page_collect_on_pagefault, NULL);
-+	unregister_trace_android_vh_do_async_mmap_readahead(mi_lb_skip_async_mmap_readahead, NULL);
-+	unregister_trace_android_vh_should_fault_around(should_skip_fault_around, NULL);
-+	unregister_trace_android_vh_ra_tuning_max_page(adjust_readahead, NULL);
-+	unregister_trace_android_vh_tune_mmap_readaround(adjust_readaround, NULL);
-+	mi_lb_exit_manager();
-+	lb_chrdev_unregister();
 +}
 +
 +static long __attribute__((no_sanitize("array-bounds"))) mi_lb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -2829,14 +2851,14 @@ index 0000000000000000000000000000000000000000..7658dabfea9ee040c0e4a670db91da22
 +	g_lb_data.cls = cls = class_create("iorap");
 +	if (IS_ERR_OR_NULL(cls)) {
 +		LB_E(322, "class create fail");
-+		err = PTR_ERR(g_lb_data.cls);
++		err = PTR_ERR(g_lb_data.cls) ?: -ENOMEM;
 +		goto unreg;
 +	}
 +	g_lb_data.dev = device_create(cls, NULL, MKDEV(g_lb_data.major, 0), NULL, "iorap_dev");
 +	if (IS_ERR_OR_NULL(g_lb_data.dev)) {
 +		LB_E(330, "device create fail");
 +		class_destroy(g_lb_data.cls);
-+		err = PTR_ERR(g_lb_data.dev);
++		err = PTR_ERR(g_lb_data.dev) ?: -ENOMEM;
 +		goto unreg;
 +	}
 +	dev_set_drvdata(g_lb_data.dev, &g_lb_data);
@@ -2847,75 +2869,93 @@ index 0000000000000000000000000000000000000000..7658dabfea9ee040c0e4a670db91da22
 +	return err;
 +}
 +
-+static inline int mi_lb_register_hooks(void)
++static void mi_lb_unregister_hooks(void)
++{
++	unregister_trace_android_vh_should_fault_around(should_skip_fault_around, NULL);
++	unregister_trace_android_vh_tune_mmap_readaround(adjust_readaround, NULL);
++	unregister_trace_android_vh_ra_tuning_max_page(adjust_readahead, NULL);
++	unregister_trace_android_vh_do_async_mmap_readahead(mi_lb_skip_async_mmap_readahead, NULL);
++	unregister_trace_android_vh_filemap_map_pages(mi_lb_page_collect_on_pagefault, NULL);
++	unregister_trace_android_vh_filemap_read(mi_lb_page_collect_on_readfile, NULL);
++	tracepoint_synchronize_unregister();
++}
++
++static int mi_lb_register_hooks(void)
 +{
 +	int ret;
 +
 +	ret = register_trace_android_vh_filemap_read(mi_lb_page_collect_on_readfile, NULL);
-+	if (ret) {
-+		LB_E(92, "register hook mi_lb_page_collect_on_readfile failed");
++	if (ret)
 +		return ret;
-+	}
 +	ret = register_trace_android_vh_filemap_map_pages(mi_lb_page_collect_on_pagefault, NULL);
-+	if (ret) {
-+		LB_E(99, "register hook mi_lb_page_collect_on_pagefault failed");
-+		unregister_trace_android_vh_filemap_read(mi_lb_page_collect_on_readfile, NULL);
-+		return ret;
-+	}
++	if (ret)
++		goto undo_filemap_read;
 +	ret = register_trace_android_vh_do_async_mmap_readahead(mi_lb_skip_async_mmap_readahead, NULL);
 +	if (ret)
-+		LB_E(106, "register hook mi_lb_page_collect_on_pagefault failed");
++		goto undo_filemap_map_pages;
 +	ret = register_trace_android_vh_ra_tuning_max_page(adjust_readahead, NULL);
 +	if (ret)
-+		LB_E(111, "register_trace_android_vh_ra_tuning_max_page failed! ret=%d\n", ret);
++		goto undo_do_async_mmap_readahead;
 +	ret = register_trace_android_vh_tune_mmap_readaround(adjust_readaround, NULL);
 +	if (ret)
-+		LB_E(116, "register_trace_android_vh_tune_mmap_readaround failed! ret=%d\n", ret);
++		goto undo_ra_tuning_max_page;
 +	ret = register_trace_android_vh_should_fault_around(should_skip_fault_around, NULL);
 +	if (ret)
-+		LB_E(121, "register_trace_android_vh_should_fault_around failed! ret=%d\n", ret);
++		goto undo_tune_mmap_readaround;
 +	return 0;
++
++undo_tune_mmap_readaround:
++	unregister_trace_android_vh_tune_mmap_readaround(adjust_readaround, NULL);
++undo_ra_tuning_max_page:
++	unregister_trace_android_vh_ra_tuning_max_page(adjust_readahead, NULL);
++undo_do_async_mmap_readahead:
++	unregister_trace_android_vh_do_async_mmap_readahead(mi_lb_skip_async_mmap_readahead, NULL);
++undo_filemap_map_pages:
++	unregister_trace_android_vh_filemap_map_pages(mi_lb_page_collect_on_pagefault, NULL);
++undo_filemap_read:
++	unregister_trace_android_vh_filemap_read(mi_lb_page_collect_on_readfile, NULL);
++	tracepoint_synchronize_unregister();
++	return ret;
 +}
 +
 +static int __init mi_lb_init(void)
 +{
 +	int ret;
 +
-+	ret = mi_lb_chrdev_register();
-+	if (!ret) {
-+		ret = mi_lb_init_manager();
-+		if (!ret) {
-+			ret = mi_lb_register_hooks();
-+			if (ret)
-+				mi_lb_exit_manager();
-+		}
-+		if (ret)
-+			lb_chrdev_unregister();
-+	}
-+	if (ret) {
-+		LB_E(392, "lb_cold_init failed\n");
++	ret = mi_lb_init_manager();
++	if (ret)
 +		return ret;
-+	}
 +	ret = lb_hot_init();
-+	if (ret) {
-+		LB_E(397, "lb_cold_init failed\n");
-+		lb_cold_exit();
-+		return ret;
-+	}
++	if (ret)
++		goto stop_manager;
++	ret = mi_lb_register_hooks();
++	if (ret)
++		goto stop_hot;
 +	ret = mi_lb_dbg_init();
-+	if (ret) {
-+		LB_E(403, "dbg init failed\n");
-+		lb_hot_exit();
-+		lb_cold_exit();
-+		return ret;
-+	}
-+	return 0;
++	if (ret)
++		goto stop_hooks;
++	/* Publish the ioctl interface only after its dependencies are ready. */
++	ret = mi_lb_chrdev_register();
++	if (!ret)
++		return 0;
++
++	mi_lb_dbg_exit();
++stop_hooks:
++	mi_lb_unregister_hooks();
++stop_hot:
++	lb_hot_exit();
++stop_manager:
++	mi_lb_exit_manager();
++	return ret;
 +}
 +
 +static void __exit mi_lb_exit(void)
 +{
++	lb_chrdev_unregister();
++	mi_lb_dbg_exit();
++	mi_lb_unregister_hooks();
 +	lb_hot_exit();
-+	lb_cold_exit();
++	mi_lb_exit_manager();
 +}
 +
 +module_init(mi_lb_init);
@@ -2924,10 +2964,10 @@ index 0000000000000000000000000000000000000000..7658dabfea9ee040c0e4a670db91da22
 +/* @@END@@ */
 diff --git a/drivers/xiaomi/lb/lb_pkg.c b/drivers/xiaomi/lb/lb_pkg.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..45c5b4cb4c155ece27f762d60107e193605cc6b0
+index 0000000000000000000000000000000000000000..5919db71ad25cf0d2e3c748dc0d8fd171fa39558
 --- /dev/null
 +++ b/drivers/xiaomi/lb/lb_pkg.c
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,129 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/* Reconstructed from the stock lb.ko by reverse engineering; not original source. (package list) */
 +#include "lb.h"
@@ -3026,7 +3066,7 @@ index 0000000000000000000000000000000000000000..45c5b4cb4c155ece27f762d60107e193
 +
 +	LB_SELECT_LIST(is_real_timing, lock, head);
 +	mutex_lock(lock);
-+	p = list_last_entry(head, struct package_info, app_list);
++	p = list_empty(head) ? NULL : list_last_entry(head, struct package_info, app_list);
 +	mutex_unlock(lock);
 +	return p;
 +}
@@ -3044,12 +3084,11 @@ index 0000000000000000000000000000000000000000..45c5b4cb4c155ece27f762d60107e193
 +	list_for_each_entry(p, head, app_list) {
 +		if (p != package)
 +			continue;
-+		list_del(&package->app_list);
++		list_del_init(&package->app_list);
 +		if (package->is_real_timing)
 +			g_manager->nr_real_timing_apps--;
 +		else
 +			g_manager->nr_file_sequential_apps--;
-+		g_manager->total_memory -= package->mm_size;
 +		mutex_unlock(lock);
 +		if (atomic_dec_and_test(&package->refcount))
 +			package_info_do_destroy(package);
@@ -3058,9 +3097,6 @@ index 0000000000000000000000000000000000000000..45c5b4cb4c155ece27f762d60107e193
 +	mutex_unlock(lock);
 +	return false;
 +}
-+
-+void mi_lb_page_collect_on_readfile(void *data, struct file *file, loff_t pos, size_t size);
-+void mi_lb_page_collect_on_pagefault(void *data, struct file *file, pgoff_t orig_start_pgoff, pgoff_t first_pgoff, pgoff_t last_pgoff, vm_fault_t ret);
 diff --git a/platform_defconfig b/platform_defconfig
 index d5faf67..e5d258f 100644
 --- a/platform_defconfig
