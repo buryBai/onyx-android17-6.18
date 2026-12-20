@@ -13,6 +13,7 @@ CANDIDATE_SHA256 = '49ace3cc731141a2f9798ebbf48f104c4e426f40161a4bcd207e30d4c246
 
 SOURCE = 'drivers/xiaomi/mi_reclaim/mi_reclaim.c'
 STUB_SOURCE = 'drivers/xiaomi/xr_qi_compile_stub/xr_qi_compile_stub.c'
+REPLAY = 'patches/9010-xmiport36-mi-reclaim-candidate.patch'
 CONFIG = 'CONFIG_ONYX_MI_RECLAIM=m\nCONFIG_ONYX_XR_QI_COMPILE_STUB=m\n'
 KCONFIG = r'''
 
@@ -84,6 +85,22 @@ def write_once(path, data):
     path.write_bytes(data)
 
 
+def new_file_patch(path, data):
+    """Return a deterministic git-style patch that creates one text file."""
+    text = data.decode('utf-8')
+    if text and not text.endswith('\n'):
+        raise ValueError('candidate source must end with a newline: ' + path)
+    lines = text.splitlines(keepends=True)
+    header = (
+        f'diff --git a/{path} b/{path}\n'
+        'new file mode 100644\n'
+        '--- /dev/null\n'
+        f'+++ b/{path}\n'
+        f'@@ -0,0 +1,{len(lines)} @@\n'
+    ).encode('utf-8')
+    return header + b''.join(b'+' + line.encode('utf-8') for line in lines)
+
+
 def candidate_source():
     with urllib.request.urlopen(UPSTREAM, timeout=60) as response:
         original = response.read()
@@ -128,12 +145,19 @@ def apply_mi_reclaim_compile(source):
 
     candidate_path = modules / SOURCE
     stub_path = modules / STUB_SOURCE
+    replay_path = port / REPLAY
     if candidate_path.exists() or stub_path.exists():
         raise ValueError('mi_reclaim compile candidate source path already exists')
+    if replay_path.exists() or replay_path.is_symlink() or not replay_path.parent.is_dir():
+        raise ValueError('mi_reclaim replay path already exists or is unsafe')
     candidate_path.parent.mkdir(parents=True)
     stub_path.parent.mkdir(parents=True)
-    candidate_path.write_bytes(candidate_source())
-    stub_path.write_text(STUB, encoding='utf-8', newline='\n')
+    candidate = candidate_source()
+    stub = STUB.encode('utf-8')
+    candidate_path.write_bytes(candidate)
+    stub_path.write_bytes(stub)
+    replay_path.write_bytes(new_file_patch(SOURCE, candidate) +
+                            new_file_patch(STUB_SOURCE, stub))
 
     kconfig = modules / 'Kconfig'
     defconfig = modules / 'platform_defconfig'
@@ -169,5 +193,7 @@ def apply_mi_reclaim_compile(source):
         'stub_source_sha256': digest(stub_path.read_bytes()),
         'candidate': SOURCE,
         'provider': STUB_SOURCE,
+        'replay': REPLAY,
+        'replay_sha256': digest(replay_path.read_bytes()),
         'load_policy_changed': False,
     }
