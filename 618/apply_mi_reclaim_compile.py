@@ -91,7 +91,14 @@ def candidate_source():
         raise ValueError('mi_reclaim upstream source digest mismatch')
     text = original.decode()
     marker = 'u32 mi_reclaim_stats_flags;\n'
-    helper = '''u32 mi_reclaim_stats_flags;\n\n/* The stock module stores these flags in android_oem_data1[3]. */\nstatic inline unsigned long *mi_task_flags(struct task_struct *p)\n{\n\treturn (unsigned long *)&p->android_oem_data1[3];\n}\n'''
+    helper = '''u32 mi_reclaim_stats_flags;
+
+/* The stock 6.6 module stores these flags in android_oem_data1[3]. */
+static inline unsigned long *mi_task_flags(struct task_struct *p)
+{
+	return (unsigned long *)&p->android_oem_data1[3];
+}
+'''
     if text.count(marker) != 1:
         raise ValueError('mi_reclaim source marker is ambiguous')
     text = text.replace(marker, helper, 1)
