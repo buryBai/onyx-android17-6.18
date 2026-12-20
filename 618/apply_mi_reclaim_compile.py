@@ -149,12 +149,21 @@ def apply_mi_reclaim_compile(source):
     port.joinpath('components.json').write_bytes(json_bytes(data))
     port.joinpath('modules.json').write_bytes(generated['modules.json'].encode())
 
+    # Re-read the on-disk catalog and regenerate once more. The pinned stage
+    # command validates the projection from the file, so the final bytes must
+    # come from that same parser path.
+    disk_data = catalog['load_catalog'](port / 'components.json')
+    disk_generated = catalog['generated_files'](disk_data)
+    build.write_bytes(disk_generated['BUILD.bazel'].encode())
+    port.joinpath('BUILD.bazel').write_bytes(disk_generated['BUILD.bazel'].encode())
+    port.joinpath('modules.json').write_bytes(disk_generated['modules.json'].encode())
+
     inventory = json.loads(inventory_path.read_bytes())
     for path in (candidate_path, stub_path, kconfig, defconfig, build):
         inventory[path.relative_to(modules).as_posix()] = digest(path.read_bytes())
     inventory['BUILD.bazel'] = digest(build.read_bytes())
     inventory_path.write_bytes(json_bytes(dict(sorted(inventory.items()))))
-    catalog['check_generated'](port, data)
+    catalog['check_generated'](port, disk_data)
     return {
         'candidate_source_sha256': CANDIDATE_SHA256,
         'stub_source_sha256': digest(stub_path.read_bytes()),
