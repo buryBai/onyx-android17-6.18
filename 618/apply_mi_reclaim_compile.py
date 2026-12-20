@@ -27,6 +27,9 @@ STUB = r'''// SPDX-License-Identifier: GPL-2.0
 #include <linux/module.h>
 #include <linux/sched.h>
 
+void kern_qi_set_qos(struct task_struct *task, int qos);
+bool is_qos_task(struct task_struct *task);
+
 void kern_qi_set_qos(struct task_struct *task, int qos)
 {
 }
