@@ -1,41 +1,11 @@
 """Build the existing Onyx stack with an isolated mi_reclaim compile candidate."""
 
 import argparse
-import hashlib
 import importlib.util
-import json
-import os
 from pathlib import Path
 import sys
 
 from apply_mi_reclaim_compile import apply_mi_reclaim_compile
-
-
-def hashes(root):
-    return {
-        path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in sorted(root.rglob('*'))
-        if path.is_file() and path.name != '.staged-files.json'
-    }
-
-
-def print_snapshot_diagnostics(source, workspace_root):
-    source = Path(source)
-    expected_path = source / 'port/module-source-hashes.json'
-    if not expected_path.is_file():
-        return
-    expected = json.loads(expected_path.read_text())
-    candidates = list(Path(workspace_root).rglob('onyx/BUILD.bazel'))
-    print('Snapshot diagnostic candidates:', [str(path.parent) for path in candidates], flush=True)
-    for build in candidates:
-        actual = hashes(build.parent)
-        differences = [
-            (name, expected.get(name), actual.get(name))
-            for name in sorted(expected.keys() | actual.keys())
-            if expected.get(name) != actual.get(name)
-        ]
-        print('Snapshot diagnostic', build.parent, 'differences=', len(differences),
-              differences[:20], flush=True)
 
 
 def main():
@@ -57,13 +27,6 @@ def main():
     try:
         base.main()
     except Exception as error:
-        workspace_root = None
-        for index, value in enumerate(sys.argv):
-            if value == '--workspace' and index + 1 < len(sys.argv):
-                workspace_root = Path(sys.argv[index + 1]).resolve()
-                break
-        if workspace_root is not None:
-            print_snapshot_diagnostics(sys.argv[1], workspace_root)
         output = None
         for index, value in enumerate(sys.argv):
             if value == '--output' and index + 1 < len(sys.argv):

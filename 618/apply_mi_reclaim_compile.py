@@ -163,6 +163,8 @@ def apply_mi_reclaim_compile(source):
     defconfig = modules / 'platform_defconfig'
     write_once(kconfig, kconfig.read_bytes() + KCONFIG.encode())
     write_once(defconfig, defconfig.read_bytes() + CONFIG.encode())
+    port.joinpath('Kconfig').write_bytes(kconfig.read_bytes())
+    port.joinpath('platform_defconfig').write_bytes(defconfig.read_bytes())
 
     data['components'].extend(COMPONENTS)
     catalog['validate_catalog'](data)
