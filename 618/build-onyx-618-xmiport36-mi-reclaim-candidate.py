@@ -2,10 +2,36 @@
 
 import argparse
 import importlib.util
+import re
 from pathlib import Path
 import sys
 
 from apply_mi_reclaim_compile import apply_mi_reclaim_compile
+
+
+def emit_build_diagnostics(workspace_root, output):
+    """Expose the useful part of Kleaf's redirected build.log on CI failure."""
+    root = Path(workspace_root)
+    logs = sorted(root.rglob('build.log')) if root.exists() else []
+    if not logs:
+        print('No build.log found below ' + str(root), flush=True)
+        return
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    for index, log in enumerate(logs):
+        data = log.read_bytes()
+        saved = output / ('mi-reclaim-build-%d.log' % index)
+        saved.write_bytes(data)
+        lines = data.decode('utf-8', errors='replace').splitlines()
+        useful = [line for line in lines if re.search(
+            r'(error:|fatal error:|FAILED:|undefined reference|undeclared|incompatible|No such file|not declared)',
+            line, re.IGNORECASE)]
+        print('Build log:', log, 'bytes=', len(data), 'diagnostic_lines=', len(useful), flush=True)
+        for line in useful[-160:]:
+            print(line, flush=True)
+        if not useful:
+            for line in lines[-80:]:
+                print(line, flush=True)
 
 
 def main():
@@ -28,10 +54,14 @@ def main():
         base.main()
     except Exception as error:
         output = None
+        workspace = None
         for index, value in enumerate(sys.argv):
             if value == '--output' and index + 1 < len(sys.argv):
                 output = Path(sys.argv[index + 1]).resolve()
-                break
+            if value == '--workspace' and index + 1 < len(sys.argv):
+                workspace = Path(sys.argv[index + 1]).resolve()
+        if workspace is not None and output is not None:
+            emit_build_diagnostics(workspace, output)
         if output is None:
             raise
         modules = list(output.rglob('mi_reclaim.ko')) if output.exists() else []
