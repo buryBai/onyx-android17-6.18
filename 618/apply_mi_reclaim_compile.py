@@ -6,6 +6,8 @@ from pathlib import Path
 import runpy
 import urllib.request
 
+from apply_fs19xx import digest, provider_name, read_symvers
+
 
 UPSTREAM = 'https://raw.githubusercontent.com/klarnet2009/dada-closed-modules/3c6328d3485aa7a630fe39af99f5a7d3e6e4f58e/ported/mi_reclaim/mi_reclaim.c'
 UPSTREAM_SHA256 = '0d7781dfff2a2d7e8d0e5ceee2d5ed5230e1d3db161b87a950356d1fc5629c31'
@@ -202,3 +204,121 @@ def apply_mi_reclaim_compile(source):
         'replay_sha256': digest(replay_path.read_bytes()),
         'load_policy_changed': False,
     }
+
+
+def verify_mi_reclaim_compile(source, output, *, artifact=None):
+    """Audit the isolated modules without admitting either one to a load list."""
+    source, output = Path(source), Path(output)
+    receipt = json.loads((output / 'onyx-source-build.json').read_bytes())
+    raw = Path(artifact) if artifact is not None else Path(receipt['artifact'])
+    report_bytes = (raw / 'report.json').read_bytes()
+    report = json.loads(report_bytes)
+
+    def checked_raw(relative):
+        path = raw / relative
+        if report['sha256'].get(relative) != digest(path.read_bytes()):
+            raise ValueError('mi_reclaim raw artifact digest differs: ' + relative)
+        return path
+
+    release = (output / 'kernel.release').read_text().strip()
+    if (not release.startswith('6.18.66-') or report['kernel_release'] != release
+            or receipt['kernel_release'] != release
+            or report['variant'] != receipt['variant']
+            or report['variant'].get('id') != 'balanced'):
+        raise ValueError('mi_reclaim requires the Onyx balanced 6.18.66 build')
+
+    manifest = checked_raw('inputs/module-source-hashes.json')
+    if (manifest.read_bytes() != (source / 'port/module-source-hashes.json').read_bytes()
+            or json.loads(checked_raw('inputs/staged-files.json').read_bytes())
+            != json.loads(manifest.read_bytes())):
+        raise ValueError('mi_reclaim build used a different staged source inventory')
+
+    candidate_record = json.loads(
+        (source / 'port/mi-reclaim-compile-candidate.json').read_bytes())
+    if (candidate_record.get('candidate') != SOURCE
+            or candidate_record.get('provider') != STUB_SOURCE
+            or candidate_record.get('load_policy_changed') is not False):
+        raise ValueError('mi_reclaim compile candidate receipt is incomplete')
+
+    parser = runpy.run_path(str(source / 'port/verify_modules.py'))
+    modules = {}
+    for name in ('mi_reclaim.ko', 'xr_qi.ko'):
+        module = output / name
+        data = module.read_bytes()
+        sha = digest(data)
+        if (receipt['sha256'].get(name) != sha
+                or report['sha256'].get('platform/' + name) != sha
+                or checked_raw('platform/' + name).read_bytes() != data):
+            raise ValueError('mi_reclaim candidate module differs from its build receipts: ' + name)
+        info = {}
+        for item in parser['elf_sections'](module)['.modinfo'].split(b'\0'):
+            if item:
+                key, value = item.decode().split('=', 1)
+                info.setdefault(key, []).append(value)
+        magic = info.get('vermagic', [''])[0].split()
+        expected_depends = ['xr_qi'] if name == 'mi_reclaim.ko' else ['']
+        if (not magic or magic[0] != release or not {'modversions', 'aarch64'} <= set(magic)
+                or info.get('name') != [name.removesuffix('.ko')]
+                or info.get('license') != ['GPL']
+                or info.get('built_with') != ['DDK']
+                or info.get('depends') != expected_depends
+                or info.get('alias')):
+            raise ValueError('Unexpected mi_reclaim candidate metadata: ' + name)
+        modules[name] = (module, info, parser['versioned_imports'](module), sha)
+
+    core_path = checked_raw('gki/kernel_aarch64_Module.symvers')
+    if core_path.read_bytes() != (output / 'Module.symvers').read_bytes():
+        raise ValueError('mi_reclaim GKI symbol inventory differs from the build output')
+    core = read_symvers(core_path)
+
+    provider_symbols = {'kern_qi_set_qos', 'is_qos_task'}
+    provider_tables = []
+    for path in sorted((raw / 'platform').glob('*_Module.symvers')):
+        relative = path.relative_to(raw).as_posix()
+        try:
+            table = read_symvers(checked_raw(relative))
+        except ValueError:
+            continue
+        if provider_symbols <= table.keys():
+            provider_tables.append((path, table))
+    if len(provider_tables) != 1:
+        raise ValueError('Could not identify a unique xr_qi provider symbol inventory')
+    provider_path, provider = provider_tables[0]
+    if any(provider_name(entry) not in {'xr_qi', 'xr_qi_compile_stub'}
+           for entry in provider.values()):
+        raise ValueError('xr_qi provider symbol inventory has an unexpected provider name')
+    if any(provider[name][2] != 'EXPORT_SYMBOL_GPL' for name in provider_symbols):
+        raise ValueError('xr_qi provider exports are not GPL exports')
+
+    known = dict(core)
+    for name, entry in provider.items():
+        if name in known:
+            raise ValueError('xr_qi provider conflicts with a GKI export: ' + name)
+        known[name] = entry
+    imports = modules['mi_reclaim.ko'][2]
+    if not provider_symbols <= imports.keys() or 'module_layout' not in imports:
+        raise ValueError('mi_reclaim is missing the xr_qi or module_layout imports')
+    for name, crc in imports.items():
+        entry = known.get(name)
+        if not entry or entry[0] != crc:
+            raise ValueError('mi_reclaim import or CRC mismatch: ' + name)
+
+    direct = parser['verify_vendor_core_imports'](
+        [modules['mi_reclaim.ko'][0], modules['xr_qi.ko'][0]], checked_raw('gki/vmlinux'))
+    if direct['status'] != 'PASS':
+        raise ValueError('mi_reclaim direct GKI import admission failed')
+    admission = report.get('core_import_admission_validation', {})
+    hashes = admission.get('vendor_module_sha256', {})
+    if admission.get('status') != 'PASS' or any(hashes.get(name) != values[3] for name, values in modules.items()):
+        raise ValueError('mi_reclaim build-time GKI import admission is incomplete')
+
+    rows = {row['module']: row for row in report.get('module_verification', [])}
+    if (rows.get('mi_reclaim.ko', {}).get('depends') != 'xr_qi'
+            or rows.get('xr_qi.ko', {}).get('depends') != ''):
+        raise ValueError('mi_reclaim module verification rows have unexpected dependencies')
+
+    for path in output.glob('*.modules.load*'):
+        names = path.read_text().splitlines()
+        if 'mi_reclaim.ko' in names or 'xr_qi.ko' in names:
+            raise ValueError('Compile-only mi_reclaim candidate entered ' + path.name)
+    print('Verified isolated mi_reclaim.ko and xr_qi.ko: metadata, provider CRCs, GKI admission, and no load-list changes.')

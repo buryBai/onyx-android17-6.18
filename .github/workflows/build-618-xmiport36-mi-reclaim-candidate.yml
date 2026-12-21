@@ -41,6 +41,11 @@ jobs:
             --workspace "$RUNNER_TEMP/onyx-hyperos-work" \
             --output "$RUNNER_TEMP/onyx-hyperos-export" \
             --jobs "$KONOHA_BUILD_JOBS" --memory-mb "$KONOHA_BUILD_MEMORY_MB" 2>&1 | tee "$RUNNER_TEMP/mi-reclaim-candidate-ci-console.log"
+      - name: Audit isolated mi_reclaim ABI and load isolation
+        shell: bash
+        run: |
+          python3 -u 618/audit_mi_reclaim_candidate.py \
+            onyx-upstream-source "$RUNNER_TEMP/onyx-hyperos-export"
       - name: Archive compile-only candidate output
         shell: bash
         run: |
